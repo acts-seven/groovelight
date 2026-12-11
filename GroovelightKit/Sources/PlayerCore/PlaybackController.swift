@@ -81,8 +81,8 @@ public final class PlaybackController {
             if bitPerfect {
                 // The samples stay untouched: the device's own volume changes instead (when it has one).
                 if !isSyncingDeviceVolume { device?.setVolume(volume) }
-            } else if fade == nil {
-                deck.player.mainMixerNode.outputVolume = volume
+            } else {
+                applyVolumes()
             }
             onVolumeChanged?(volume)
         }
@@ -221,6 +221,11 @@ public final class PlaybackController {
     /// Whether a beat-matched mix into the next song is running, and how far through it we are (0...1).
     public private(set) var isMixing = false
     public private(set) var mixProgress: Double = 0
+    /// The crossfader between the two decks: 0 is the first deck alone, 1 the second. It follows an
+    /// automatic mix, and `setCrossfader` hands it to the user.
+    public private(set) var crossfader: Double = 0
+    /// A mix the user is driving by hand with the crossfader.
+    public private(set) var isManualMix = false
     /// The running crossfade's two songs, for the waveforms (nil when not fading).
     public private(set) var mixDisplay: MixDisplay?
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -240,7 +245,8 @@ public final class PlaybackController {
             deck.player.delegate = deck.bridge
             deck.player.mainMixerNode.outputVolume = 0
         }
-        deck.player.mainMixerNode.outputVolume = volume
+        crossfader = activeIndex == 0 ? 0 : 1
+        applyVolumes()
         deck.tapGate.isOpen = true
     }
 
@@ -389,6 +395,8 @@ public final class PlaybackController {
             enqueuedDecoder = nil
             state = .playing
             lastError = nil
+            crossfader = activeIndex == 0 ? 0 : 1
+            applyVolumes()
             beginItem(item)
             if let startedAt {
                 pendingStartTime = nil
@@ -540,6 +548,71 @@ public final class PlaybackController {
         }
         if let total = player.totalTime, total > 0 { duration = total }
         startCrossfadeIfDue()
+        applyVolumes()
+    }
+
+    /// Puts the volume on both decks through the crossfader: the fader's side at full level, the other
+    /// deck silent, and both on equal-power curves while a mix runs. Every volume change comes through
+    /// here, and the ticker re-checks it, so no path can leave the output at a stale level.
+    private func applyVolumes() {
+        guard !bitPerfect else { return }
+        let position = Float(crossfader)
+        decks[0].player.mainMixerNode.outputVolume = volume * cos(position * .pi / 2)
+        decks[1].player.mainMixerNode.outputVolume = volume * sin(position * .pi / 2)
+    }
+
+    /// The output level of each deck, for tests and diagnostics.
+    var deckOutputVolumes: [Float] { decks.map { $0.player.mainMixerNode.outputVolume } }
+
+    /// Moves the crossfader by hand. Dragging it away from the playing deck starts the next song so there
+    /// is something to blend into; dragging it during an automatic mix takes the mix over; and bringing it
+    /// fully onto the incoming deck ends the mix.
+    public func setCrossfader(_ position: Double) {
+        guard !bitPerfect else { return }
+        let clamped = min(max(position, 0), 1)
+        if fade == nil {
+            let playingSide: Double = activeIndex == 0 ? 0 : 1
+            guard abs(clamped - playingSide) > 0.001 else {
+                crossfader = playingSide
+                applyVolumes()
+                return
+            }
+            startManualMix()
+            guard fade != nil else { return }
+        } else if !isManualMix {
+            // The user grabs the fader mid-mix: the automation stops and the user drives.
+            fade?.task.cancel()
+            isManualMix = true
+        }
+        crossfader = clamped
+        let fromSide: Double = fade?.outgoing.index == 0 ? 0 : 1
+        mixProgress = fromSide == 0 ? clamped : 1 - clamped
+        if beatmatchEnabled, bassSwapEnabled {
+            let cutoffs = BassSwap.cutoffs(progress: mixProgress)
+            fade?.outgoing.setFadeFilters(lowPass: cutoffs.outgoingLowPass, highPass: nil)
+            deck.setFadeFilters(lowPass: nil, highPass: cutoffs.incomingHighPass)
+        }
+        applyVolumes()
+        if abs(clamped - (activeIndex == 0 ? 0 : 1)) < 0.001 { completeFade() }
+    }
+
+    /// Starts the next song on the other deck, beat-matched, and leaves the blend to the crossfader.
+    private func startManualMix() {
+        guard fade == nil, state == .playing, !bitPerfect,
+              let next = queue.nextForAutoAdvance, canMix(to: next),
+              let decoder = try? Self.makeDecoder(for: next) else { return }
+        var incomingStart: TimeInterval = 0
+        var ratio: Double? = bpmRatio(for: next)
+        if beatmatchEnabled, let current = queue.current,
+           let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
+            let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid, at: currentTime, crossfade: 30)
+            incomingStart = plan.incomingStart
+            ratio = plan.tempoRatio
+        }
+        let startedAt = Self.seekBeforePlaying(decoder, to: ratio == nil ? nil : incomingStart)
+        beginCrossfade(next: next, outgoing: deck, incoming: decks[1 - activeIndex], decoder: decoder,
+                       length: 30, incomingStart: startedAt ?? 0,
+                       usePhase: startedAt != nil, tempoRatio: ratio, manual: true)
     }
 
     // MARK: - Crossfade
@@ -636,7 +709,8 @@ public final class PlaybackController {
     /// filters over length seconds. Shared by the end-of-song fade and Mix to Next Now.
     private func beginCrossfade(next: PlayableItem, outgoing: Deck, incoming: Deck,
                                 decoder: any PCMDecoding, length: TimeInterval,
-                                incomingStart: TimeInterval, usePhase: Bool, tempoRatio: Double?) {
+                                incomingStart: TimeInterval, usePhase: Bool, tempoRatio: Double?,
+                                manual: Bool = false) {
         // Both songs' grids and positions, for the waveforms' beat alignment: kept only if the
         // incoming deck actually starts (below).
         let display = MixDisplay(outgoingGrid: queue.current.flatMap(Self.grid(for:)),
@@ -679,26 +753,41 @@ public final class PlaybackController {
 
         isMixing = true
         mixProgress = 0
+        // The crossfader runs from the outgoing deck's side to the incoming deck's side.
+        let fromSide: Double = outgoing.index == 0 ? 0 : 1
+        if manual {
+            isManualMix = true
+            crossfader = fromSide
+            fade = (outgoing, Task {})
+            applyVolumes()
+            return
+        }
         let realLength = length / Double(rate)
         let task = Task { [weak self] in
             let steps = max(Int(realLength / 0.05), 1)
             for step in 1...steps {
                 try? await Task.sleep(for: .milliseconds(50))
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled else { break }
                 // Equal-power curves keep the sum constant through the fade.
                 let progress = Double(step) / Double(steps)
                 self.mixProgress = progress
+                self.crossfader = fromSide + (1 - 2 * fromSide) * progress
                 if self.bassSwapEnabled && self.beatmatchEnabled {
                     let cutoffs = BassSwap.cutoffs(progress: progress)
                     outgoing.setFadeFilters(lowPass: cutoffs.outgoingLowPass, highPass: nil)
                     incoming.setFadeFilters(lowPass: nil, highPass: cutoffs.incomingHighPass)
                 }
-                incoming.player.mainMixerNode.outputVolume = self.volume * Float(sin(progress * .pi / 2))
-                outgoing.player.mainMixerNode.outputVolume = self.volume * Float(cos(progress * .pi / 2))
+                self.applyVolumes()
             }
-            self?.completeFade()
+            self?.finishAutomaticFade()
         }
         fade = (outgoing, task)
+    }
+
+    /// The automatic fade's task ends here. A mix the user has taken over with the crossfader is not ended.
+    private func finishAutomaticFade() {
+        guard !isManualMix else { return }
+        completeFade()
     }
 
     /// Ends a crossfade now (it finished, or the user acted): the outgoing deck stops, the current one is at full volume.
@@ -706,6 +795,7 @@ public final class PlaybackController {
         guard let fade else { return }
         self.fade = nil
         isMixing = false
+        isManualMix = false
         mixProgress = 0
         mixDisplay = nil
         fade.task.cancel()
@@ -713,8 +803,9 @@ public final class PlaybackController {
         fade.outgoing.levelTap.reset()
         fade.outgoing.setFadeFilters(lowPass: nil, highPass: nil)
         deck.setFadeFilters(lowPass: nil, highPass: nil)
-        fade.outgoing.player.mainMixerNode.outputVolume = 0
-        deck.player.mainMixerNode.outputVolume = volume
+        // The crossfader rests on the deck that plays now, and the other deck is silent.
+        crossfader = activeIndex == 0 ? 0 : 1
+        applyVolumes()
         // The beat-matched pitch only lasts for the fade.
         deck.setRate(bitPerfect ? 1 : rate)
     }

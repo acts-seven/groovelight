@@ -378,15 +378,13 @@ public actor LibraryScanner {
     private static func enumerateFiles(in root: URL) -> (audio: [FileInfo], cues: [FileInfo]) {
         let extensions = TagReader.supportedExtensions
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
-                                                              options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return ([], []) }
         var audio: [FileInfo] = []
         var cues: [FileInfo] = []
-        for case let url as URL in enumerator {
-            let ext = url.pathExtension.lowercased()
-            guard ext == "cue" || extensions.contains(ext),
-                  let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
-            let info = FileInfo(url: url.standardizedFileURL, size: Int64(values.fileSize ?? 0), modifiedAt: values.contentModificationDate ?? .distantPast)
+        // FastFileWalker reads a whole directory chunk per syscall, which matters on slow USB drives.
+        for entry in FastFileWalker.walk(root) {
+            let ext = entry.url.pathExtension.lowercased()
+            guard ext == "cue" || extensions.contains(ext) else { continue }
+            let info = FileInfo(url: entry.url.standardizedFileURL, size: entry.size, modifiedAt: entry.modifiedAt)
             if ext == "cue" { cues.append(info) } else { audio.append(info) }
         }
         return (audio, cues)

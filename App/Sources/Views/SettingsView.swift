@@ -22,7 +22,6 @@ struct GeneralSettings: View {
     @Environment(AppModel.self) private var model
     @AppStorage(AppTheme.key) private var theme = AppTheme.system
     @State private var checksForUpdates = Updates.shared.automaticallyChecks
-    @State private var xmlImporter = AppleMusicXMLImporter()
 
     var body: some View {
         Form {
@@ -69,11 +68,11 @@ struct GeneralSettings: View {
                     panel.allowedContentTypes = [.xml]
                     panel.message = "Choose a Music / iTunes Library.xml export."
                     guard panel.runModal() == .OK, let url = panel.url else { return }
-                    Task { await xmlImporter.importFavorites(from: url, database: model.database) }
+                    Task { await model.xmlImporter.importFavorites(from: url, database: model.database) }
                 }
-                .disabled(xmlImporter.isWorking)
-                if !xmlImporter.report.isEmpty {
-                    Text(xmlImporter.report).font(.footnote).foregroundStyle(.secondary)
+                .disabled(model.xmlImporter.isWorking)
+                if !model.xmlImporter.report.isEmpty {
+                    Text(model.xmlImporter.report).font(.footnote).foregroundStyle(.secondary)
                 }
                 Button(model.appleMusic.isWorking ? "Working…" : "Copy All Favourites to Apple Music") {
                     Task { await model.appleMusic.mirrorAllFavorites() }

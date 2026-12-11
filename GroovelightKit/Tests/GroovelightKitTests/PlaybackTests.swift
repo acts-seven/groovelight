@@ -120,6 +120,91 @@ struct PlaybackTests {
         #expect(tap.snapshot().isEmpty)
     }
 
+    @Test(.timeLimit(.minutes(1))) func crossfaderStartsTheNextSongAndBlendsByHand() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-xfader-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(6, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0.5
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(!player.isMixing)
+        #expect(player.crossfader == 0) // the first deck plays alone
+
+        // Dragging the fader away from the playing deck brings the next song in to blend with.
+        player.setCrossfader(0.75)
+        #expect(player.isMixing)
+        #expect(player.isManualMix)
+        #expect(player.queue.current?.id == 1)
+        let outgoing = 0.5 * cos(0.75 * Double.pi / 2)
+        let incoming = 0.5 * sin(0.75 * Double.pi / 2)
+        #expect(abs(Double(player.deckOutputVolumes[0]) - outgoing) < 0.01)
+        #expect(abs(Double(player.deckOutputVolumes[1]) - incoming) < 0.01)
+
+        // The volume reaches both decks while the blend is held.
+        player.volume = 0.25
+        #expect(abs(Double(player.deckOutputVolumes[0]) - outgoing / 2) < 0.01)
+        #expect(abs(Double(player.deckOutputVolumes[1]) - incoming / 2) < 0.01)
+
+        // Fully onto the incoming deck: the mix is over and the outgoing deck is silent.
+        player.setCrossfader(1)
+        #expect(!player.isMixing)
+        #expect(!player.isManualMix)
+        #expect(abs(Double(player.deckOutputVolumes[1]) - 0.25) < 0.01)
+        #expect(abs(Double(player.deckOutputVolumes[0])) < 0.001)
+        #expect(player.crossfader == 1)
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func volumeChangeDuringAnAutomaticMixReachesBothDecks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-xfader-auto-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(8, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0.5
+        player.crossfadeDuration = 4
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        player.mixNextNow()
+        #expect(player.isMixing)
+        try await Task.sleep(for: .milliseconds(300))
+
+        // The fader follows the mix.
+        #expect(player.crossfader > 0 && player.crossfader < 1)
+        #expect(abs(player.crossfader - player.mixProgress) < 0.001)
+
+        // Turn the volume down mid-mix: both decks follow on equal-power curves (their squares sum to the volume's).
+        player.volume = 0.2
+        try await Task.sleep(for: .milliseconds(150))
+        let a = Double(player.deckOutputVolumes[0]), b = Double(player.deckOutputVolumes[1])
+        #expect(abs((a * a + b * b) - 0.04) < 0.005)
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func grabbingTheCrossfaderTakesOverAnAutomaticMix() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-xfader-take-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(8, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0.2
+        player.crossfadeDuration = 4
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        player.mixNextNow()
+        #expect(player.isMixing)
+        try await Task.sleep(for: .milliseconds(200))
+
+        player.setCrossfader(0.3)
+        #expect(player.isManualMix)
+        let held = player.crossfader
+        try await Task.sleep(for: .milliseconds(500))
+        // The automation no longer moves the fader, and the mix stays open for the user to finish.
+        #expect(player.crossfader == held)
+        #expect(player.isMixing)
+        #expect(abs(Double(player.deckOutputVolumes[1]) - 0.2 * sin(0.3 * Double.pi / 2)) < 0.01)
+        player.stop()
+    }
+
     @Test(.timeLimit(.minutes(1))) func mixNextNowStartsTheOverlapImmediately() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-mixnow-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

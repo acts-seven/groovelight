@@ -115,6 +115,8 @@ final class AppModel {
     /// Bumped to move the keyboard focus to the toolbar search field.
     private(set) var searchFocusRequest = 0
     var isShowingNowPlaying = false
+    /// Whether the window shows the Dashboard instead of a library page (see SidebarView).
+    var isShowingDashboard = false
     /// The "Mix this next" sheet: songs that fit the current song's tempo and key.
     var isShowingMixSuggestions = false
     /// Song whose beat grid is being corrected by hand.
@@ -487,6 +489,11 @@ final class AppModel {
 
     /// Turns Auto Mix on or off and remembers it; coming on fills the queue with songs the auto-DJ picks.
     func setAutoMix(_ on: Bool) {
+        if on, player.bitPerfect {
+            // A mix changes the samples (pitch and fades), so bit-perfect has to go.
+            player.bitPerfect = false
+            UserDefaults.standard.set(false, forKey: PlaybackPrefs.bitPerfect)
+        }
         player.isAutomixing = on
         UserDefaults.standard.set(on, forKey: PlaybackPrefs.autoMix)
         if on { topUpAutoMixQueue() }
@@ -533,8 +540,8 @@ final class AppModel {
                                             genreChangesInLastSongs: genreChangesInLastSongs, now: now),
               let track = try? await database.writer.read({ db in try Track.fetchOne(db, key: pick.id) }) else { return false }
         player.playLater([playableItem(for: track)])
-        autoMixReasons[pick.id] = Self.reason(for: pick)
-        print("Auto Mix: queued \(track.title) — \(Self.reason(for: pick))")
+        autoMixReasons[pick.id] = Self.reason(for: pick, from: currentCandidate)
+        NSLog("Auto Mix: queued %@ - %@", track.title, Self.reason(for: pick, from: currentCandidate))
         if let genre = pick.genre, !genre.isEmpty, autoMixGenres.last != genre {
             autoMixGenres.append(genre)
             if autoMixGenres.count > 4 { autoMixGenres.removeFirst() }
@@ -547,12 +554,24 @@ final class AppModel {
         zip(autoMixGenres, autoMixGenres.dropFirst()).filter { $0 != $1 }.count
     }
 
-    /// One line saying why a song was picked: "126 BPM · 9A · House".
-    private static func reason(for pick: AutoMixCandidate) -> String {
-        var parts = ["\(Int(pick.bpm.rounded())) BPM"]
-        if let key = pick.key { parts.append(key.camelot) }
-        if let genre = pick.genre, !genre.isEmpty { parts.append(genre) }
+    /// One line saying why a song was picked: "2 BPM faster · same key · Minimal House".
+    private static func reason(for pick: AutoMixCandidate, from current: AutoMixCandidate) -> String {
+        var parts: [String] = []
+        let delta = Int((pick.bpm - current.bpm).rounded())
+        parts.append(delta == 0 ? "same tempo" : "\(abs(delta)) BPM \(delta > 0 ? "faster" : "slower")")
+        if let key = pick.key, let from = current.key {
+            let steps = from.distance(to: key)
+            parts.append(steps == 0 ? "same key" : "key \(steps) step\(steps == 1 ? "" : "s") away")
+        }
+        if let genre = firstGenre(pick.genre), genre != firstGenre(current.genre) { parts.append(genre) }
         return parts.joined(separator: " · ")
+    }
+
+    /// The first of a song's genres ("Dub Techno; Dub" -> "Dub Techno").
+    private static func firstGenre(_ genre: String?) -> String? {
+        guard let genre else { return nil }
+        let first = genre.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        return first.isEmpty ? nil : first
     }
 
     /// Queues the songs right after the one playing and starts a beat-matched mix into them.

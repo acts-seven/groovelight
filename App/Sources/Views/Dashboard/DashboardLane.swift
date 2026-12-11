@@ -47,6 +47,7 @@ struct DeckLane {
     /// Whether the lane's deck is playing right now.
     var isPlaying: Bool
 
+    @MainActor
     init(role: DeckRole, player: PlaybackController, date: Date, outgoingItem: PlayableItem?) {
         let mix = player.mixDisplay
         let elapsed = mix.map { date.timeIntervalSince($0.startedAt) } ?? 0
@@ -142,13 +143,19 @@ struct MixForecast: Equatable {
 
     /// The mix the engine will start when the song gets near its end, or nil when it will not
     /// (nothing playing, no next song, no fade length, the two songs may not be mixed, or a mix is already running).
+    @MainActor
     static func planned(for player: PlaybackController, at time: TimeInterval) -> MixForecast? {
         guard player.state == .playing, !player.isMixing, player.crossfadeDuration > 0,
               let current = player.current, let next = player.queue.nextForAutoAdvance,
               canMix(player, current, next) else { return nil }
         if player.beatmatchEnabled, let outgoing = grid(of: current), let incoming = grid(of: next) {
-            let plan = MixPlanner.planFinalPhrase(outgoing: outgoing, incoming: incoming, at: time,
-                                                  duration: player.duration, crossfade: player.crossfadeDuration)
+            // The engine overlaps the last whole phrase (player.mixPhraseBars bars): mirror that here, so
+            // the countdown and the marker land where the mix will.
+            let bars = MixPlanner.phraseBars(for: outgoing, preferred: player.mixPhraseBars)
+            let plan = MixPlanner.planPhrase(outgoing: outgoing, incoming: incoming, at: time,
+                                             duration: player.duration, phraseBars: bars)
+                ?? MixPlanner.planFinalPhrase(outgoing: outgoing, incoming: incoming, at: time,
+                                              duration: player.duration, crossfade: player.crossfadeDuration)
             return MixForecast(start: plan.crossfadeStart, incomingStart: plan.incomingStart,
                                tempoRatio: plan.tempoRatio, length: plan.crossfadeDuration)
         }
@@ -163,6 +170,7 @@ struct MixForecast: Equatable {
     }
 
     /// Whether the engine would blend these two songs (it keeps the rule to itself; this is the same one).
+    @MainActor
     private static func canMix(_ player: PlaybackController, _ current: PlayableItem, _ next: PlayableItem) -> Bool {
         guard !player.bitPerfect, next != current else { return false }
         if player.crossfadeSkipsSameAlbum, !player.isAutomixing, let album = current.albumKey, album == next.albumKey {

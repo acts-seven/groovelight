@@ -77,14 +77,13 @@ struct DashboardAutoMixCard: View {
             && player.queue.nextForAutoAdvance != nil
     }
 
-    /// The same switch as in Settings, Playback: it also applies the saved mix settings (length, beatmatch).
+    /// The same switch as everywhere else: it turns bit-perfect off (a mix changes the samples), lets the
+    /// auto-DJ fill the queue, and then applies the saved mix settings (length, phrase, beatmatch).
     private func setAutoMix(_ on: Bool) {
-        let player = model.player
-        player.isAutomixing = on
-        UserDefaults.standard.set(on, forKey: PlaybackPrefs.autoMix)
-        PlaybackPrefs.apply(to: player)
+        model.setAutoMix(on)
+        PlaybackPrefs.apply(to: model.player)
         // Auto Mix turns the bass swap on by itself; the switch on this card has the last word.
-        player.bassSwapEnabled = UserDefaults.standard.bool(forKey: PlaybackPrefs.bassSwap)
+        model.player.bassSwapEnabled = UserDefaults.standard.bool(forKey: PlaybackPrefs.bassSwap)
     }
 
     private func setBassSwap(_ on: Bool) {
@@ -115,7 +114,7 @@ struct DashboardMixQueueCard: View {
                     VStack(spacing: 0) {
                         ForEach(Array(upcoming.enumerated()), id: \.element.id) { offset, item in
                             DashboardQueueRow(number: offset + 1, item: item, genre: genres[item.id],
-                                              reason: Self.reason(for: item),
+                                              reason: model.autoMixReasons[item.id],
                                               playNow: { player.jump(toQueueIndex: first + offset) },
                                               remove: { player.removeFromQueue(at: first + offset) })
                             if offset < upcoming.count - 1 { Divider() }
@@ -132,10 +131,6 @@ struct DashboardMixQueueCard: View {
         }
     }
 
-    /// Why the auto-picker chose this song, in one line ("same key, 2% faster").
-    /// The picker (BeatKit.AutoMixPicker) is being built in parallel and does not explain its picks yet: this is the
-    /// one place to fill in when it can. An empty reason leaves the line out of the row.
-    private static func reason(for item: PlayableItem) -> String? { nil }
 }
 
 private struct DashboardQueueRow: View {

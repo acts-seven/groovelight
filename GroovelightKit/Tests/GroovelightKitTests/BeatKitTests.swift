@@ -262,6 +262,47 @@ struct TempoDatabaseTests {
         #expect(manual?.bpm == 128)
     }
 
+    @Test func unreadableSongsLeaveTheBacklogForAWeek() throws {
+        let database = try LibraryDatabaseTests.seeded()
+        let id = try database.trackLocations().map(\.id)[0]
+
+        try database.markTempoFailed(trackId: id)
+        let backlog = try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, limit: 10) }
+        #expect(!backlog.contains(id))
+        #expect(backlog.count == 5)
+        #expect(!(try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, among: [id]) }).contains(id))
+
+        let progress = try database.writer.read { try LibraryDatabase.tempoProgress($0) }
+        #expect(progress.failed == 1)
+        #expect(progress.measured == 0)
+        #expect(progress.total == 6)
+
+        // A week later it is tried again, so a repaired file is not lost for good.
+        try database.writer.write { db in
+            try db.execute(sql: "UPDATE track SET tempoFailedAt = datetime('now', '-8 days') WHERE id = ?", arguments: [id])
+        }
+        #expect((try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, limit: 10) }).contains(id))
+        #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).failed == 0)
+    }
+
+    @Test func aSuccessfulAnalysisClearsTheFailedMark() throws {
+        let database = try LibraryDatabaseTests.seeded()
+        let id = try database.trackLocations().map(\.id)[1]
+
+        try database.markTempoFailed(trackId: id)
+        try database.setAnalysis(AudioAnalysis(grid: nil, key: nil), trackId: id)
+        let stillMarked = try database.writer.read { db in
+            try Bool.fetchOne(db, sql: "SELECT tempoFailedAt IS NOT NULL FROM track WHERE id = ?", arguments: [id]) ?? true
+        }
+        #expect(!stillMarked)
+        #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).measured == 1)
+
+        // Re-measuring the library puts every song back, the failed ones included.
+        try database.setBPM(120, trackId: id)
+        try database.clearTempoForReanalysis()
+        #expect((try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, limit: 10) }).count == 6)
+    }
+
     @Test func analysisStoresPhaseAndKeyAndSuggestsMixes() throws {
         let database = try LibraryDatabaseTests.seeded()
         let ids = try database.trackLocations().map(\.id)

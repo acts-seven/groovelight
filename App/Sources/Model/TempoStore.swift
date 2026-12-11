@@ -10,6 +10,8 @@ import Observation
 final class TempoStore {
     private(set) var measured = 0
     private(set) var total = 0
+    /// Songs whose file could not be read, waiting out the week before they are tried again.
+    private(set) var failed = 0
     private(set) var isRunning = false
 
     @ObservationIgnored private let database: LibraryDatabase
@@ -25,6 +27,7 @@ final class TempoStore {
                 for try await progress in database.observe({ try LibraryDatabase.tempoProgress($0) }) {
                     self?.measured = progress.measured
                     self?.total = progress.total
+                    self?.failed = progress.failed
                 }
             } catch {}
         }
@@ -56,9 +59,13 @@ final class TempoStore {
         isRunning = true
         task = Task { [weak self, database] in
             var failuresInARow = 0
+            /// Songs recorded as unreadable in this batch: progress, so the pass carries on instead of
+            /// giving up when a run of files cannot be read.
+            var markedThisBatch = 0
             jobs: while let self, !Task.isCancelled {
                 let wanted = self.priority
                 self.priority = []
+                markedThisBatch = 0
                 let skipped = self.skipped
                 var ids = (try? await database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, among: wanted) }) ?? []
                 let fromBacklog = ids.isEmpty
@@ -106,11 +113,22 @@ final class TempoStore {
                     case .failure:
                         self.skipped.insert(id)
                         failuresInARow += 1
+                        // A file that is there but cannot be read (empty, truncated, a format no decoder
+                        // opens) would be retried on every pass and stall the backlog: record it so the pass
+                        // moves on. A missing file (an unplugged drive) is not recorded, so it is measured
+                        // as soon as the drive is back.
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            try? database.markTempoFailed(trackId: id)
+                            markedThisBatch += 1
+                        }
                     }
                     if power.onBattery { try? await Task.sleep(for: .seconds(2)) } // a gentle pace
                     if !self.priority.isEmpty || failuresInARow >= Self.failureLimit { break }
                 }
-                if failuresInARow >= Self.failureLimit, self.priority.isEmpty { break }
+                // A run of failures with nothing recorded means the drive itself is unavailable (or the
+                // same files keep failing): stop. Files recorded as unreadable are not retried, so the
+                // next batch is new work and the pass goes on.
+                if failuresInARow >= Self.failureLimit, self.priority.isEmpty, markedThisBatch == 0 { break }
             }
             self?.task = nil
             self?.isRunning = false

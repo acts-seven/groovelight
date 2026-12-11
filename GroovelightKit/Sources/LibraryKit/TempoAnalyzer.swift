@@ -120,7 +120,7 @@ public extension LibraryDatabase {
     func clearTempoForReanalysis() throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET tempoCheckedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
+                UPDATE track SET tempoCheckedAt = NULL, tempoFailedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
                 barsPerPhrase = NULL, keyTonic = NULL, keyMinor = NULL WHERE bpm IS NOT NULL
                 """)
         }
@@ -141,21 +141,31 @@ public extension LibraryDatabase {
     func setAnalysis(_ analysis: AudioAnalysis, trackId: Int64) throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET bpm = ?, tempoCheckedAt = ?, beatPhase = ?, beatsPerBar = ?, barsPerPhrase = ?,
-                keyTonic = ?, keyMinor = ? WHERE id = ?
+                UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoFailedAt = NULL, beatPhase = ?, beatsPerBar = ?,
+                barsPerPhrase = ?, keyTonic = ?, keyMinor = ? WHERE id = ?
                 """, arguments: [analysis.grid.map { Int($0.bpm.rounded()) }, Date.now,
                                  analysis.grid?.firstBeat, analysis.grid?.beatsPerBar, analysis.grid?.barsPerPhrase,
                                  analysis.key?.key.tonic, analysis.key.map { $0.key.isMinor }, trackId])
+        }
+    }
+
+    /// Records that a song's file could not be read, so the analysis pass moves on instead of retrying it
+    /// on every pass. A later success clears it, and it is retried after a week (a repaired file is not lost).
+    func markTempoFailed(trackId: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE track SET tempoFailedAt = ? WHERE id = ?", arguments: [Date.now, trackId])
         }
     }
 }
 
 public extension LibraryDatabase {
     /// Songs not analyzed yet, most recently added first. A BPM tag does not count as analyzed:
-    /// the measured beat phase and key are what a beat-matched mix needs.
+    /// the measured beat phase and key are what a beat-matched mix needs. A song whose file could not be
+    /// read is left out for a week, so one broken file cannot stall the pass.
     static func trackIdsNeedingTempo(_ db: Database, limit: Int) throws -> [Int64] {
         try Int64.fetchAll(db, sql: """
             SELECT id FROM track WHERE tempoCheckedAt IS NULL
+            AND (tempoFailedAt IS NULL OR tempoFailedAt < datetime('now', '-7 days'))
             ORDER BY dateAdded DESC LIMIT ?
             """, arguments: [limit])
     }
@@ -166,15 +176,21 @@ public extension LibraryDatabase {
         let found = Set(try Int64.fetchAll(db, sql: """
             SELECT id FROM track WHERE id IN (\(ids.map { _ in "?" }.joined(separator: ",")))
             AND tempoCheckedAt IS NULL
+            AND (tempoFailedAt IS NULL OR tempoFailedAt < datetime('now', '-7 days'))
             """, arguments: StatementArguments(ids)))
         return ids.filter(found.contains)
     }
 
     /// Number of songs already checked (a detected BPM or a confirmed undecodable file), out of the
-    /// whole library (a BPM tag is not a check: phase and key are measured too). This is the progress row.
-    static func tempoProgress(_ db: Database) throws -> (measured: Int, total: Int) {
+    /// whole library (a BPM tag is not a check: phase and key are measured too), and how many are
+    /// waiting out the week after a file could not be read. This is the progress row.
+    static func tempoProgress(_ db: Database) throws -> (measured: Int, total: Int, failed: Int) {
         let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
         let measured = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track WHERE tempoCheckedAt IS NOT NULL") ?? 0
-        return (measured, total)
+        let failed = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM track WHERE tempoCheckedAt IS NULL
+            AND tempoFailedAt IS NOT NULL AND tempoFailedAt >= datetime('now', '-7 days')
+            """) ?? 0
+        return (measured, total, failed)
     }
 }

@@ -21,7 +21,7 @@ enum PlaybackPrefs {
     static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     static func register() {
-        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true, beatmatch: false, bassSwap: true, autoMix: false, mixLength: 30.0, tempoAnalysis: false,
+        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true, beatmatch: false, bassSwap: true, autoMix: false, mixLength: 30.0, tempoAnalysis: true,
                                                   normalization: VolumeNormalization.off.rawValue, rate: 1.0,
                                                   bitPerfect: false, exclusive: false, readAhead: false])
     }

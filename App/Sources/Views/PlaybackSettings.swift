@@ -108,6 +108,12 @@ struct PlaybackSettings: View {
                                 Text("\(tempo?.measured ?? 0) of \(tempo?.total ?? 0) detected")
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
+                                if (tempo?.failed ?? 0) > 0 {
+                                    Text("\(tempo?.failed ?? 0) unreadable")
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                        .help("Songs whose file could not be read (empty or damaged). They are left out of the pass and tried again in a week.")
+                                }
                             }
                         }
                         Button("Re-measure Library for Beatmatching") { confirmingReanalysis = true }

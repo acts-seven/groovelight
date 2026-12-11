@@ -89,38 +89,61 @@ final class AppleMusicBridge {
         _ = try? await run(script)
     }
 
-    /// Mirrors every loved song to Music.app in batches, so favourites reach the iPhone.
-    /// One script holding thousands of file literals compiles slowly and can fail, so it goes in chunks.
+    /// Mirrors every loved song to Music.app, so favourites reach the iPhone.
+    ///
+    /// Searching Music's 80,000 tracks once per favourite would take hours in AppleScript. Instead the locations are
+    /// read in one pass, matched here, and written back in batches by row index.
     func mirrorAllFavorites() async {
         guard !isWorking else { return }
-        let paths = (try? database.lovedTrackPaths()) ?? []
-        guard !paths.isEmpty else {
+        let loved = (try? database.lovedTrackPaths()) ?? []
+        guard !loved.isEmpty else {
             report = "No loved songs to mirror."
             return
         }
         isWorking = true
         defer { isWorking = false }
-        var mirrored = 0
-        for chunk in paths.chunked(into: 100) {
-            let items = chunk.map { "POSIX file \(quote($0))" }.joined(separator: ", ")
-            let script = """
+
+        do {
+            let listing = try await run("""
             tell application "Music"
-                set done to 0
-                repeat with p in {\(items)}
+                set out to ""
+                set i to 0
+                repeat with t in tracks of library playlist 1
+                    set i to i + 1
                     try
-                        set t to (first track of library playlist 1 whose location is p)
-                        set favorited of t to true
-                        set done to done + 1
+                        set out to out & i & tab & (POSIX path of (location of t)) & linefeed
                     end try
                 end repeat
-                return done
+                return out
             end tell
-            """
-            if let output = try? await run(script), let count = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                mirrored += count
+            """)
+            var indexByPath: [String: Int] = [:]
+            for line in listing.split(whereSeparator: \.isNewline) {
+                let parts = line.split(separator: "\t", maxSplits: 1)
+                guard parts.count == 2, let index = Int(parts[0]) else { continue }
+                indexByPath[String(parts[1])] = index
             }
+            let indices = loved.compactMap { indexByPath[$0] }
+            guard !indices.isEmpty else {
+                report = "None of the \(loved.count) loved songs are in Music.app yet."
+                return
+            }
+            for batch in stride(from: 0, to: indices.count, by: 250) {
+                let slice = indices[batch..<min(batch + 250, indices.count)]
+                _ = try await run("""
+                tell application "Music"
+                    repeat with i in {\(slice.map(String.init).joined(separator: ", "))}
+                        try
+                            set favorited of track i of library playlist 1 to true
+                        end try
+                    end repeat
+                end tell
+                """)
+            }
+            report = "Mirrored \(indices.count) favourites to Apple Music."
+        } catch {
+            report = "Could not mirror favourites: \(error.localizedDescription)"
         }
-        report = "Mirrored \(mirrored) of \(paths.count) favourites to Apple Music."
     }
 
     // MARK: - Running AppleScript

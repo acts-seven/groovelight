@@ -34,6 +34,8 @@ final class AppModel {
     let database: LibraryDatabase
     /// Mirrors favourites to Music.app, so they still reach the iPhone.
     let appleMusic: AppleMusicBridge
+    /// Reads favourites out of Music / iTunes XML exports.
+    let xmlImporter = AppleMusicXMLImporter()
     let artwork: ArtworkCache
     let player = PlaybackController()
     /// The user's cassettes for Now Playing's cassette skin.
@@ -212,6 +214,15 @@ final class AppModel {
         // Scripted setup: open with -GLAddFolder /path/to/music to add and scan a large library without the panel.
         if let index = CommandLine.arguments.firstIndex(of: "-GLAddFolder"), index + 1 < CommandLine.arguments.count {
             addLibraryFolder(URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+        }
+        // -GLImportFavoritesXML /path/Library.xml: apply an Apple Music export's favourites to the library.
+        if let index = CommandLine.arguments.firstIndex(of: "-GLImportFavoritesXML"), index + 1 < CommandLine.arguments.count {
+            let url = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            Task { await self.xmlImporter.importFavorites(from: url, database: self.database) }
+        }
+        // -GLMirrorFavorites: copy the library's loved songs back to Music.app.
+        if CommandLine.arguments.contains("-GLMirrorFavorites") {
+            Task { await self.appleMusic.mirrorAllFavorites() }
         }
 #endif
 

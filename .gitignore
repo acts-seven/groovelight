@@ -16,3 +16,4 @@ dist/
 GroovelightKit/.build*/
 build/
 build-verify/
+old-sandboxed-app.app/

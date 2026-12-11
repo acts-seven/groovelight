@@ -72,7 +72,6 @@ targets:
     entitlements:
       path: App/Groovelight.entitlements
       properties:
-        com.apple.security.app-sandbox: true
         com.apple.security.files.user-selected.read-write: true
         com.apple.security.files.bookmarks.app-scope: true
         com.apple.security.network.client: true
@@ -143,7 +142,11 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
       configs:
         Debug:
-          CODE_SIGN_ENTITLEMENTS: App/nu-music-debug.entitlements
+          IS_SANDBOXED: NO
+          CODE_SIGN_ENTITLEMENTS: App/Groovelight.entitlements
+        Release:
+          IS_SANDBOXED: YES
+          CODE_SIGN_ENTITLEMENTS: App/nu-music-release.entitlements
 
   # Groovelight for iPhone, iPad and iPhone Duo (see the plan in Obsidian, "Groovelight for iOS and iPadOS").
   Groovelight iOS:

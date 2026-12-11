@@ -19,8 +19,10 @@ struct SettingsView: View {
 }
 
 struct GeneralSettings: View {
+    @Environment(AppModel.self) private var model
     @AppStorage(AppTheme.key) private var theme = AppTheme.system
     @State private var checksForUpdates = Updates.shared.automaticallyChecks
+    @State private var xmlImporter = AppleMusicXMLImporter()
 
     var body: some View {
         Form {
@@ -44,6 +46,47 @@ struct GeneralSettings: View {
                     Text("New versions come from Groovelight's releases on GitHub and are verified before they are installed.")
                         .foregroundStyle(.secondary)
                 }
+            }
+            Section {
+                Button(model.appleMusic.isWorking ? "Importing…" : "Import Favourites from Apple Music") {
+                    Task { await model.appleMusic.importFavorites() }
+                }
+                .disabled(model.appleMusic.isWorking)
+                if !model.appleMusic.report.isEmpty {
+                    Text(model.appleMusic.report)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Apple Music")
+            } footer: {
+                Text("Loving a song here is mirrored back to Music.app, so favourites still reach your iPhone.")
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Button("Import Favourites from Library.xml…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.xml]
+                    panel.message = "Choose a Music / iTunes Library.xml export."
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    Task { await xmlImporter.importFavorites(from: url, database: model.database) }
+                }
+                .disabled(xmlImporter.isWorking)
+                if !xmlImporter.report.isEmpty {
+                    Text(xmlImporter.report).font(.footnote).foregroundStyle(.secondary)
+                }
+                Button(model.appleMusic.isWorking ? "Working…" : "Copy All Favourites to Apple Music") {
+                    Task { await model.appleMusic.mirrorAllFavorites() }
+                }
+                .disabled(model.appleMusic.isWorking)
+                if !model.appleMusic.report.isEmpty {
+                    Text(model.appleMusic.report).font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Recover Favourites")
+            } footer: {
+                Text("The XML recovers the favourites Apple Music no longer shows; copying them back restores iPhone sync.")
+                    .foregroundStyle(.secondary)
             }
             CommandLineSection()
         }

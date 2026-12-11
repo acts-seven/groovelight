@@ -1,13 +1,13 @@
 {
-  "originHash" : "34d2387d9784d514993c2f42b270532f8f439296022a7fa8577ad65045b99f35",
+  "originHash" : "7bcdfa57c40429258b80e0e4b9e4ebc08d1b19c38e9a8b4a53bf4cb970523fea",
   "pins" : [
     {
       "identity" : "avfaudioextensions",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/sbooth/AVFAudioExtensions",
       "state" : {
-        "revision" : "276deda6780b974be0d3dacf1bb0a890754b9e1b",
-        "version" : "0.5.1"
+        "revision" : "f7e9726a9e4f2840eba21995e4fdeeaf9fabd356",
+        "version" : "0.5.2"
       }
     },
     {
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/sbooth/CXXMessageQueue",
       "state" : {
-        "revision" : "0e9d1901f281986822e4ad2d6d6d9b5ecbe3c7db",
-        "version" : "0.2.2"
+        "revision" : "459fa2ac8d8e5c4369616d33acf462c921ba15a1",
+        "version" : "0.2.3"
       }
     },
     {
@@ -155,39 +155,12 @@
       }
     },
     {
-      "identity" : "sfbaudioengine",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/sbooth/SFBAudioEngine.git",
-      "state" : {
-        "revision" : "7dea577e74723a182189687ab84d962c4607c3d5",
-        "version" : "0.14.0"
-      }
-    },
-    {
       "identity" : "sndfile-binary-xcframework",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/sbooth/sndfile-binary-xcframework",
       "state" : {
         "revision" : "52f73460dc04ba789ad3007ad004faa328b732dd",
         "version" : "0.1.2"
-      }
-    },
-    {
-      "identity" : "sparkle",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/sparkle-project/Sparkle",
-      "state" : {
-        "revision" : "eef1a539a373c1f1a320624b1130fc5de7b2e100",
-        "version" : "2.10.0"
-      }
-    },
-    {
-      "identity" : "swift-argument-parser",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-argument-parser",
-      "state" : {
-        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
-        "version" : "1.8.2"
       }
     },
     {

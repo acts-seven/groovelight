@@ -9,9 +9,22 @@ final class ArtworkLoader: @unchecked Sendable {
 
     var cache: ArtworkCache?
     private let images = NSCache<NSString, NSImage>()
+    /// Decodes already under way, by key: a scrolling list shows the same cover in several rows at
+    /// once, and each of them would otherwise decode it again.
+    private let loads = ArtworkLoads()
 
     init() {
-        images.countLimit = 600
+        images.countLimit = 1_500
+        // Images are charged by their decoded pixels, so a big library can't grow the cache into the gigabytes.
+        images.totalCostLimit = 384 * 1024 * 1024
+    }
+
+    /// Decoded bytes of an image, what the cache's total cost limit counts.
+    private static func cost(of image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return rep.pixelsWide * rep.pixelsHigh * 4
+        }
+        return 64 * 1024
     }
 
     func cached(hash: String, size: ArtworkCache.Size) -> NSImage? {
@@ -19,16 +32,32 @@ final class ArtworkLoader: @unchecked Sendable {
     }
 
     func image(hash: String, size: ArtworkCache.Size) async -> NSImage? {
-        let key = "\(hash)_\(size.rawValue)" as NSString
-        if let image = images.object(forKey: key) { return image }
+        let key = "\(hash)_\(size.rawValue)"
+        if let image = images.object(forKey: key as NSString) { return image }
         guard let url = cache?.url(for: hash, size: size) else { return nil }
-        let image = await Task.detached(priority: .userInitiated) { () -> NSImage? in
-            guard let image = NSImage(contentsOf: url) else { return nil }
-            // Force decode now instead of during the first draw on the main thread.
-            _ = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            return image
-        }.value
-        if let image { images.setObject(image, forKey: key) }
+        let image = await loads.load(key: key) {
+            await Task.detached(priority: .userInitiated) { () -> NSImage? in
+                guard let image = NSImage(contentsOf: url) else { return nil }
+                // Force decode now instead of during the first draw on the main thread.
+                _ = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                return image
+            }.value
+        }
+        if let image { images.setObject(image, forKey: key as NSString, cost: Self.cost(of: image)) }
+        return image
+    }
+}
+
+/// The decodes in flight: concurrent requests for one image share a single task.
+private actor ArtworkLoads {
+    private var inflight: [String: Task<NSImage?, Never>] = [:]
+
+    func load(key: String, operation: @escaping @Sendable () async -> NSImage?) async -> NSImage? {
+        if let existing = inflight[key] { return await existing.value }
+        let task = Task { await operation() }
+        inflight[key] = task
+        let image = await task.value
+        inflight[key] = nil
         return image
     }
 }

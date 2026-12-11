@@ -1,6 +1,6 @@
-name: Groovelight
+name: nu-music
 options:
-  bundleIdPrefix: dev.irwingbraga
+  bundleIdPrefix: dev.actsseven
   deploymentTarget:
     macOS: "15.0"
     iOS: "26.1"
@@ -8,7 +8,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.9.10"
+    MARKETING_VERSION: "0.9.11"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -21,7 +21,7 @@ packages:
     url: https://github.com/apple/swift-argument-parser
     from: 1.5.0
 targets:
-  Groovelight:
+  nu-music:
     type: application
     platform: macOS
     # A shared scheme, so `xcodebuild -scheme Groovelight` works on a freshly generated project.
@@ -84,11 +84,11 @@ targets:
           - $(PRODUCT_BUNDLE_IDENTIFIER)-spki
         # The command line tool reaches the app on a message port named after this group (ControlKit's ControlPort).
         com.apple.security.application-groups:
-          - MHW58UT524.dev.irwingbraga.groovelight
+          - MHW58UT524.dev.actsseven.numusic
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Groovelight
+        CFBundleDisplayName: nu-music
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.music
@@ -134,13 +134,16 @@ targets:
         NSHumanReadableCopyright: ""
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.irwingbraga.groovelight
+        PRODUCT_BUNDLE_IDENTIFIER: dev.actsseven.numusic
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
         ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: Groovelight
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         GENERATE_INFOPLIST_FILE: NO
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: App/nu-music-debug.entitlements
 
   # Groovelight for iPhone, iPad and iPhone Duo (see the plan in Obsidian, "Groovelight for iOS and iPadOS").
   Groovelight iOS:
@@ -211,7 +214,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: Groovelight
-        PRODUCT_BUNDLE_IDENTIFIER: dev.irwingbraga.groovelight
+        PRODUCT_BUNDLE_IDENTIFIER: dev.actsseven.numusic.ios
         # iPhone (iPhone Duo included) and iPad.
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -234,7 +237,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: groovelight
-        PRODUCT_BUNDLE_IDENTIFIER: dev.irwingbraga.groovelight.cli
+        PRODUCT_BUNDLE_IDENTIFIER: dev.actsseven.numusic.cli
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
         ENABLE_HARDENED_RUNTIME: YES

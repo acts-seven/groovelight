@@ -7,6 +7,9 @@ struct HomeView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("home.range") private var range: ListeningStats.Range = .month
     @State private var stats: ListeningStats?
+    /// Whether anything was ever played: decides between the first-run card and the dashboard.
+    /// One cheap existence check, not a second full aggregation on every play.
+    @State private var hasAnyEver = false
 
     var body: some View {
         ScrollView {
@@ -22,6 +25,9 @@ struct HomeView: View {
         .navigationTitle("Home")
         .task { await model.home.refresh() }
         .observing(model.database, id: range, { [range] db in try LibraryDatabase.listeningStats(db, range: range) }) { stats = $0 }
+        .observing(model.database, id: 0, { try LibraryDatabase.hasListeningHistory($0) }) { hasAnyEver = $0 }
+        // The picker changed: show the spinner, not the old range's dashboard under the new selection.
+        .onChange(of: range) { stats = nil }
     }
 
     private var header: some View {
@@ -61,32 +67,77 @@ struct HomeView: View {
     // MARK: Dashboard
 
     @ViewBuilder private var dashboard: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("Your Listening")
                     .font(.system(size: 22, weight: .bold))
                 Spacer()
-                Picker("Range", selection: $range) {
-                    Text("Week").tag(ListeningStats.Range.week)
-                    Text("Month").tag(ListeningStats.Range.month)
-                    Text("Year").tag(ListeningStats.Range.year)
-                    Text("All Time").tag(ListeningStats.Range.all)
+                // No history at all: the ranges would all be empty, so keep the page quiet.
+                if hasAnyEver {
+                    Picker("Range", selection: $range) {
+                        Text("Week").tag(ListeningStats.Range.week)
+                        Text("Month").tag(ListeningStats.Range.month)
+                        Text("Year").tag(ListeningStats.Range.year)
+                        Text("All Time").tag(ListeningStats.Range.all)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
             }
             if let stats {
-                if stats.plays == 0 && stats.minutes == 0 {
-                    ContentUnavailableView("Nothing played yet", systemImage: "chart.bar",
-                                           description: Text("Play some music, or import your Last.fm history in Settings, Last.fm, and your listening shows here."))
-                        .frame(minHeight: 220)
+                if !hasAnyEver {
+                    startListeningCard
+                } else if stats.plays == 0 && stats.minutes == 0 {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chart.bar").foregroundStyle(.secondary)
+                        Text("Nothing played in this range.")
+                        Button("Show All Time") { range = .all }
+                            .buttonStyle(.link)
+                    }
+                    .font(.subheadline)
+                    .padding(.vertical, 6)
                 } else {
                     StatsDashboard(stats: stats)
                 }
             } else {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 200)
+                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
             }
+        }
+    }
+
+    /// First run: one compact card with a real action, instead of a large empty chart area.
+    private var startListeningCard: some View {
+        HStack(alignment: .center, spacing: 16) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.system(size: 20, weight: .light))
+                .foregroundStyle(Color.brand)
+                .frame(width: 42, height: 42)
+                .background(Color.brand.opacity(0.12), in: .circle)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Your listening shows up here").font(.headline)
+                Text("Minutes, plays and the songs you keep coming back to, by week, month or year. Last.fm history can be imported in Settings.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            Button("Play Something") { playSomething() }
+                .glassProminentButtonStyle()
+        }
+        .padding(18)
+        .background(.quaternary.opacity(0.3), in: .rect(cornerRadius: 16))
+    }
+
+    /// Plays a random album, so a fresh library starts with something rather than a choice.
+    private func playSomething() {
+        Task { @MainActor in
+            let tracks = (try? await model.database.writer.read { db -> [Track] in
+                // One album key, picked by SQLite: no need to load every album first.
+                guard let key = try LibraryDatabase.randomAlbumKey(db) else { return [] }
+                return try LibraryDatabase.tracks(db, albumKey: key)
+            }) ?? []
+            if !tracks.isEmpty { model.play(tracks) }
         }
     }
 }

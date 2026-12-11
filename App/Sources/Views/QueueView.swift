@@ -1,3 +1,4 @@
+import BeatKit
 import PlayerCore
 import SwiftUI
 
@@ -98,10 +99,19 @@ struct QueueRow: View {
                 Text(item.title)
                     .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
                     .lineLimit(1)
-                Text(item.artist)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.artist)
+                        .lineLimit(1)
+                    if let tempo = item.bpm, tempo > 0 {
+                        Text("\(Int(tempo.rounded())) BPM" + (item.musicalKey.map { " · \($0.camelot)" } ?? ""))
+                            .monospacedDigit()
+                            // Mixing info must stay legible: secondary, like the artist beside it.
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
             }
             Spacer()
             Text(formatDuration(item.duration))

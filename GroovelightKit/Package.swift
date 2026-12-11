@@ -5,6 +5,7 @@ let package = Package(
     name: "GroovelightKit",
     platforms: [.macOS(.v15), .iOS(.v26)],
     products: [
+        .library(name: "BeatKit", targets: ["BeatKit"]),
         .library(name: "PlayerCore", targets: ["PlayerCore"]),
         .library(name: "LibraryKit", targets: ["LibraryKit"]),
         .library(name: "Visualizers", targets: ["Visualizers"]),
@@ -16,17 +17,21 @@ let package = Package(
         .library(name: "Skins", targets: ["Skins"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/sbooth/SFBAudioEngine.git", from: "0.9.1"),
+        // A patched copy of SFBAudioEngine 0.14.0: an empty ID3v2 RVA2 channel list no longer
+        // calls front() on an empty std::list (which aborts the process). See Vendor/SFBAudioEngine/README.md.
+        .package(path: "Vendor/SFBAudioEngine"),
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.9.0"),
     ],
     targets: [
+        .target(name: "BeatKit"),
         .target(
             name: "PlayerCore",
-            dependencies: [.product(name: "SFBAudioEngine", package: "SFBAudioEngine")]
+            dependencies: ["BeatKit", .product(name: "SFBAudioEngine", package: "SFBAudioEngine")]
         ),
         .target(
             name: "LibraryKit",
             dependencies: [
+                "BeatKit",
                 .product(name: "SFBAudioEngine", package: "SFBAudioEngine"),
                 .product(name: "GRDB", package: "GRDB.swift"),
             ]
@@ -58,7 +63,7 @@ let package = Package(
         .target(name: "ControlKit"),
         .testTarget(
             name: "GroovelightKitTests",
-            dependencies: ["PlayerCore", "LibraryKit", "Visualizers", "MetadataKit", "Scrobbler", "WirelessSync", "WirelessSyncClient", "ControlKit", "Skins", .product(name: "SFBAudioEngine", package: "SFBAudioEngine"), .product(name: "GRDB", package: "GRDB.swift")],
+            dependencies: ["BeatKit", "PlayerCore", "LibraryKit", "Visualizers", "MetadataKit", "Scrobbler", "WirelessSync", "WirelessSyncClient", "ControlKit", "Skins", .product(name: "SFBAudioEngine", package: "SFBAudioEngine"), .product(name: "GRDB", package: "GRDB.swift")],
             resources: [.copy("Fixtures")]
         ),
     ]

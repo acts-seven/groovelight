@@ -245,6 +245,23 @@ public final class LibraryDatabase: Sendable {
                 t.primaryKey(["day", "kind"])
             }
         }
+        migrator.registerMigration("v16-tempoChecked") { db in
+            // Marks a song's tempo as checked even when it could not be measured, so it is not retried forever.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "tempoCheckedAt", .datetime)
+            }
+        }
+        migrator.registerMigration("v17-beatPhaseAndKey") { db in
+            // Where a song's beats and phrases fall, and its detected key: both measured from the audio,
+            // not present in a BPM tag. Null until Detect BPM / background analysis measures the song.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "beatPhase", .double)
+                t.add(column: "beatsPerBar", .integer)
+                t.add(column: "barsPerPhrase", .integer)
+                t.add(column: "keyTonic", .integer)
+                t.add(column: "keyMinor", .boolean)
+            }
+        }
         migrator.registerMigration("v15-composers") { db in
             // The composer a classical song is listed under (nil: listed under its artist), kept up to date by
             // `refreshComposerGroups`, and how an album is listed when chosen on its page.
@@ -479,6 +496,11 @@ extension LibraryDatabase {
 
     public static func allTracks(_ db: Database) throws -> [Track] {
         try Track.order(Column("title").collating(.nocase)).fetchAll(db)
+    }
+
+    /// The key of a random album (nil for an empty library): what "Play Something" starts.
+    public static func randomAlbumKey(_ db: Database) throws -> String? {
+        try String.fetchOne(db, sql: "SELECT albumKey FROM track ORDER BY RANDOM() LIMIT 1")
     }
 
     public static func playlists(_ db: Database) throws -> [Playlist] {

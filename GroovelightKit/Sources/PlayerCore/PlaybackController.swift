@@ -1,4 +1,6 @@
 import AVFAudio
+import BeatKit
+import os
 #if os(macOS)
 import CoreAudio
 #endif
@@ -8,6 +10,27 @@ import SFBAudioEngine
 
 public enum PlaybackState: Sendable {
     case stopped, playing, paused
+}
+
+/// What a running crossfade is playing, for the player bar's two waveforms: both songs' beat grids,
+/// where each deck is in its song when the fade began, and how the incoming song is pitched.
+public struct MixDisplay: Sendable, Equatable {
+    public var outgoingGrid: BeatGrid?
+    public var incomingGrid: BeatGrid?
+    public var outgoingStart: TimeInterval
+    public var incomingStart: TimeInterval
+    /// The incoming deck's playback rate (1 with no tempo match).
+    public var tempoRatio: Double
+    public var startedAt: Date
+    public var length: TimeInterval
+    /// The player's speed setting: the fade runs length / rate of real time.
+    public var rate: Double
+
+    public func progress(elapsed: TimeInterval) -> Double {
+        length > 0 ? min(max(elapsed * rate / length, 0), 1) : 1
+    }
+
+    public var progress: Double { progress(elapsed: Date.now.timeIntervalSince(startedAt)) }
 }
 
 /// Where the sound goes and whether it gets there untouched (bit-perfect).
@@ -90,10 +113,17 @@ public final class PlaybackController {
         didSet { refreshEnqueuedNext(force: true) }
     }
 
+    /// Beat-matched crossfade: the incoming song is pitched to the outgoing song's tempo while it fades in.
+    public var beatmatchEnabled = false
+    /// With beatmatch on, swap the low end during the fade instead of crossfading the whole mix equally.
+    public var bassSwapEnabled = true
     /// Songs that follow each other on the same album play gaplessly even with crossfade on (live albums, DJ mixes).
     public var crossfadeSkipsSameAlbum = true {
         didSet { refreshEnqueuedNext(force: true) }
     }
+
+    /// Auto Mix: Next mixes into the following song instead of cutting to it, even across an album boundary.
+    public var isAutomixing = false
 
     /// Playback speed (0.5 to 2), keeping the pitch.
     public var rate: Float = 1 {
@@ -174,9 +204,25 @@ public final class PlaybackController {
     @ObservationIgnored private let decks: [Deck]
     @ObservationIgnored private var activeIndex = 0
     var deck: Deck { decks[activeIndex] }
+    /// Which deck is playing the current song (the other one is fading out or idle).
+    public var activeDeckIndex: Int { activeIndex }
+    /// The current deck's playback rate (1 at normal speed), to map the waveform to song time.
+    public var currentDeckRate: Double { Double(deck.timePitch.bypass ? 1 : deck.timePitch.rate) }
+    /// Recent loudness of a deck, oldest first, for the mini waveforms.
+    public func recentLevels(deck index: Int) -> [Float] { decks[index].levelTap.snapshot().map(\.level) }
+
+    /// Recent loudness with each sample's duration, for drawing the waveform against the beat grid.
+    public func waveformHistory(deck index: Int) -> [(level: Float, seconds: Float)] {
+        decks[index].levelTap.snapshot().map { ($0.level, $0.seconds) }
+    }
     private var player: AudioPlayer { deck.player }
     /// The crossfade in progress: the deck fading out and the task moving the volumes.
     @ObservationIgnored private var fade: (outgoing: Deck, task: Task<Void, Never>)?
+    /// Whether a beat-matched mix into the next song is running, and how far through it we are (0...1).
+    public private(set) var isMixing = false
+    public private(set) var mixProgress: Double = 0
+    /// The running crossfade's two songs, for the waveforms (nil when not fading).
+    public private(set) var mixDisplay: MixDisplay?
     @ObservationIgnored private var ticker: Task<Void, Never>?
     /// The item we already handed to the engine for gapless playback.
     @ObservationIgnored private var enqueuedNext: PlayableItem?
@@ -244,11 +290,17 @@ public final class PlaybackController {
         state = .stopped
         currentTime = 0
         analyzer.reset()
+        for deck in decks { deck.levelTap.reset() }
         ReadAhead.shared.keep([])
     }
 
     public func next() {
         completeFade()
+        // Auto Mix: blend into the next song rather than cutting to it (when there is one and it can start).
+        if isAutomixing, queue.nextForAutoAdvance != nil {
+            mixNextNow()
+            if fade != nil { return }
+        }
         finishCurrentForReporting()
         if queue.skipForward() != nil {
             startCurrent()
@@ -286,6 +338,7 @@ public final class PlaybackController {
         if player.seek(time: time) {
             currentTime = time
             lastTickTime = time
+            deck.levelTap.reset()
         }
     }
 
@@ -493,31 +546,120 @@ public final class PlaybackController {
 
     /// Whether the move to `next` fades (rather than following gaplessly).
     private func shouldCrossfade(to next: PlayableItem) -> Bool {
-        guard crossfadeDuration > 0, !bitPerfect, let current = queue.current, next != current else { return false }
-        if crossfadeSkipsSameAlbum, let album = current.albumKey, album == next.albumKey { return false }
+        crossfadeDuration > 0 && canMix(to: next)
+    }
+
+    /// Whether two songs can be mixed at all (the explicit Mix command does not need crossfade enabled).
+    private func canMix(to next: PlayableItem) -> Bool {
+        guard !bitPerfect, let current = queue.current, next != current else { return false }
+        // Auto Mix blends across album boundaries too: the same-album rule is for the automatic end-of-song fade.
+        if crossfadeSkipsSameAlbum, !isAutomixing, let album = current.albumKey, album == next.albumKey { return false }
         return true
+    }
+
+    /// A measured beat grid for an item. A BPM tag has no phase, so it cannot align two songs by itself.
+    private static func grid(for item: PlayableItem) -> BeatGrid? {
+        guard let bpm = item.bpm, bpm > 0, let phase = item.beatPhase else { return nil }
+        return BeatGrid(bpm: bpm, firstBeat: phase,
+                        beatsPerBar: item.beatsPerBar ?? 4, barsPerPhrase: item.barsPerPhrase ?? 8)
+    }
+
+    /// Tempo ratio from BPM tags when there is no measured beat grid.
+    private func bpmRatio(for next: PlayableItem) -> Double? {
+        guard beatmatchEnabled, let outgoing = queue.current?.bpm, let incoming = next.bpm,
+              outgoing > 0, incoming > 0 else { return nil }
+        return MixPlanner.tempoRatio(outgoing: outgoing, incoming: incoming)
+    }
+
+    /// Starts a beat-matched mix into the next song now, over the crossfade/mix length, rather than
+    /// waiting for the end of the current song. Used by Auto Mix and the Mix to Next Now command.
+    public func mixNextNow() {
+        guard fade == nil, !stopsAfterCurrentItem, state == .playing,
+              let next = queue.nextForAutoAdvance, canMix(to: next),
+              duration - currentTime > 1 else { return }
+        // The explicit mix command always has a length, even when crossfade is off in Settings.
+        let configured = crossfadeDuration > 0 ? crossfadeDuration : 30
+        let length = min(configured, duration - currentTime - 0.05)
+        guard length >= 0.5 else { return }
+        let outgoing = deck
+        let incoming = decks[1 - activeIndex]
+        guard let decoder = try? Self.makeDecoder(for: next) else { return }
+
+        var incomingStart: TimeInterval = 0
+        var ratio: Double? = bpmRatio(for: next)
+        if beatmatchEnabled, let current = queue.current,
+           let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
+            let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid,
+                                       at: currentTime, crossfade: length)
+            incomingStart = plan.incomingStart
+            ratio = plan.tempoRatio
+        }
+        let startedAt = Self.seekBeforePlaying(decoder, to: ratio == nil ? nil : incomingStart)
+        beginCrossfade(next: next, outgoing: outgoing, incoming: incoming, decoder: decoder,
+                       length: length, incomingStart: startedAt ?? 0,
+                       usePhase: startedAt != nil, tempoRatio: ratio)
     }
 
     /// Near the end of a song, starts the next one on the other deck and fades over.
     private func startCrossfadeIfDue() {
         guard fade == nil, !stopsAfterCurrentItem, state == .playing, duration > 0, let next = queue.nextForAutoAdvance,
               shouldCrossfade(to: next) else { return }
-        // Short songs fade over at most half their length.
-        let length = min(crossfadeDuration, duration / 2)
-        guard duration - currentTime <= length else { return }
+        // With two measured grids, wait for the outgoing song's phrase boundary and start the incoming
+        // song on its own first downbeat there. Without them, fall back to the plain time-based fade.
+        var length = min(crossfadeDuration, duration / 2)
+        var incomingStart: TimeInterval = 0
+        var plan: MixPlan?
+        if beatmatchEnabled, let current = queue.current,
+           let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
+            let candidate = MixPlanner.planFinalPhrase(outgoing: outgoingGrid, incoming: incomingGrid,
+                                                       at: currentTime, duration: duration,
+                                                       crossfade: crossfadeDuration)
+            // The tick runs every 250 ms, so accept a boundary we just crossed.
+            guard currentTime >= candidate.crossfadeStart - 0.13 else { return }
+            plan = candidate
+            length = candidate.crossfadeDuration
+            incomingStart = candidate.incomingStart
+        } else {
+            guard duration - currentTime <= length else { return }
+        }
 
-        let outgoing = deck
-        let incoming = decks[1 - activeIndex]
-        let decoder: any PCMDecoding
+        guard let decoder = try? Self.makeDecoder(for: next) else { return }
+        // Seeking before play puts the incoming first beat at the fade start (no audible jump).
+        let startedAt = Self.seekBeforePlaying(decoder, to: plan == nil ? nil : incomingStart)
+        beginCrossfade(next: next, outgoing: deck, incoming: decks[1 - activeIndex], decoder: decoder,
+                       length: length, incomingStart: startedAt ?? 0,
+                       usePhase: plan != nil && startedAt != nil,
+                       tempoRatio: plan?.tempoRatio ?? bpmRatio(for: next))
+    }
+
+    /// Runs the overlap: starts the incoming deck, hands the queue over, then moves volumes and bass
+    /// filters over length seconds. Shared by the end-of-song fade and Mix to Next Now.
+    private func beginCrossfade(next: PlayableItem, outgoing: Deck, incoming: Deck,
+                                decoder: any PCMDecoding, length: TimeInterval,
+                                incomingStart: TimeInterval, usePhase: Bool, tempoRatio: Double?) {
+        // Both songs' grids and positions, for the waveforms' beat alignment: kept only if the
+        // incoming deck actually starts (below).
+        let display = MixDisplay(outgoingGrid: queue.current.flatMap(Self.grid(for:)),
+                                 incomingGrid: Self.grid(for: next),
+                                 outgoingStart: currentTime, incomingStart: incomingStart,
+                                 tempoRatio: tempoRatio ?? 1, startedAt: .now, length: length,
+                                 rate: Double(rate))
+        incoming.player.mainMixerNode.outputVolume = 0
+        incoming.setGain(gain(for: next))
+        if beatmatchEnabled, bassSwapEnabled {
+            let start = BassSwap.cutoffs(progress: 0)
+            outgoing.setFadeFilters(lowPass: start.outgoingLowPass, highPass: nil)
+            incoming.setFadeFilters(lowPass: nil, highPass: start.incomingHighPass)
+        }
+        if let tempoRatio { incoming.setRate(rate * Float(tempoRatio)) }
         do {
-            decoder = try Self.makeDecoder(for: next)
-            incoming.player.mainMixerNode.outputVolume = 0
-            incoming.setGain(gain(for: next))
             try incoming.player.play(decoder)
         } catch {
-            // Unplayable: let the song end and the queue move on as usual.
+            outgoing.setFadeFilters(lowPass: nil, highPass: nil)
+            incoming.setFadeFilters(lowPass: nil, highPass: nil)
             return
         }
+        mixDisplay = display
         // The incoming deck is now the current one.
         finishCurrentForReporting()
         queue.advanceAfterEnd()
@@ -529,16 +671,28 @@ public final class PlaybackController {
         enqueuedNext = nil
         enqueuedDecoder = nil
         beginItem(next)
+        if usePhase {
+            currentTime = incomingStart
+            lastTickTime = incomingStart
+        }
         enqueueNextForGapless()
 
+        isMixing = true
+        mixProgress = 0
         let realLength = length / Double(rate)
         let task = Task { [weak self] in
             let steps = max(Int(realLength / 0.05), 1)
             for step in 1...steps {
                 try? await Task.sleep(for: .milliseconds(50))
                 guard let self, !Task.isCancelled else { return }
-                // Equal-power curves: the sum stays as loud through the fade.
+                // Equal-power curves keep the sum constant through the fade.
                 let progress = Double(step) / Double(steps)
+                self.mixProgress = progress
+                if self.bassSwapEnabled && self.beatmatchEnabled {
+                    let cutoffs = BassSwap.cutoffs(progress: progress)
+                    outgoing.setFadeFilters(lowPass: cutoffs.outgoingLowPass, highPass: nil)
+                    incoming.setFadeFilters(lowPass: nil, highPass: cutoffs.incomingHighPass)
+                }
                 incoming.player.mainMixerNode.outputVolume = self.volume * Float(sin(progress * .pi / 2))
                 outgoing.player.mainMixerNode.outputVolume = self.volume * Float(cos(progress * .pi / 2))
             }
@@ -551,10 +705,18 @@ public final class PlaybackController {
     private func completeFade() {
         guard let fade else { return }
         self.fade = nil
+        isMixing = false
+        mixProgress = 0
+        mixDisplay = nil
         fade.task.cancel()
         fade.outgoing.player.stop()
+        fade.outgoing.levelTap.reset()
+        fade.outgoing.setFadeFilters(lowPass: nil, highPass: nil)
+        deck.setFadeFilters(lowPass: nil, highPass: nil)
         fade.outgoing.player.mainMixerNode.outputVolume = 0
         deck.player.mainMixerNode.outputVolume = volume
+        // The beat-matched pitch only lasts for the fade.
+        deck.setRate(bitPerfect ? 1 : rate)
     }
 
     // MARK: - Bit-perfect output
@@ -741,20 +903,44 @@ final class Deck: @unchecked Sendable {
     let timePitch = AVAudioUnitTimePitch()
     /// Volume normalization: an EQ without bands, used for its global gain.
     let gainNode = AVAudioUnitEQ(numberOfBands: 0)
+    /// Two filters for the beat-matched bass swap: band 0 low-passes the outgoing deck, band 1
+    /// high-passes the incoming one until the bass changes hands.
+    let fadeEQ = AVAudioUnitEQ(numberOfBands: 2)
     let tapGate = TapGate()
+    /// Recent loudness of this deck, for the two mini waveforms in the player bar.
+    let levelTap = LevelTap()
     var bridge: DelegateBridge?
 
     init(index: Int, analyzer: SpectrumAnalyzer) {
         self.index = index
         timePitch.bypass = true
         gainNode.bypass = true
-        Self.installProcessing(on: player, chain: [timePitch, gainNode, equalizer.node], analyzer: analyzer, gate: tapGate)
+        fadeEQ.bands[0].filterType = .lowPass
+        fadeEQ.bands[1].filterType = .highPass
+        fadeEQ.bands[0].bypass = true
+        fadeEQ.bands[1].bypass = true
+        Self.installProcessing(on: player, chain: [timePitch, gainNode, fadeEQ, equalizer.node], analyzer: analyzer,
+                               gate: tapGate, level: levelTap)
     }
 
     func setRate(_ rate: Float) {
         timePitch.rate = rate
         // Not processing at normal speed keeps the sound untouched.
         timePitch.bypass = rate == 1
+    }
+
+    /// Filters used during a beat-matched fade; nil disables that band.
+    func setFadeFilters(lowPass: Double?, highPass: Double?) {
+        func set(_ band: AVAudioUnitEQFilterParameters, to hz: Double?) {
+            if let hz {
+                band.frequency = Float(min(max(hz, 20), 20_000))
+                band.bypass = false
+            } else {
+                band.bypass = true
+            }
+        }
+        set(fadeEQ.bands[0], to: lowPass)
+        set(fadeEQ.bands[1], to: highPass)
     }
 
     /// Loudness gain in dB (nil: none). Boosts are limited, as the songs' peaks are not known.
@@ -770,7 +956,8 @@ final class Deck: @unchecked Sendable {
     /// Connects the chain between the source and the mixer and taps the mixer for the analyzer.
     /// Nonisolated on purpose: these closures run on SFBAudioEngine / AVAudioEngine threads, and closures formed in a
     /// main-actor context would trap there under Swift 6 isolation checks.
-    nonisolated private static func installProcessing(on player: AudioPlayer, chain: [AVAudioNode], analyzer: SpectrumAnalyzer, gate: TapGate) {
+    nonisolated private static func installProcessing(on player: AudioPlayer, chain: [AVAudioNode], analyzer: SpectrumAnalyzer,
+                                                      gate: TapGate, level: LevelTap) {
         let sourceNode = player.sourceNode
         player.modifyProcessingGraph { engine in
             let format = sourceNode.outputFormat(forBus: 0)
@@ -779,7 +966,25 @@ final class Deck: @unchecked Sendable {
             engine.connect(sourceNode, to: chain[0], format: format)
             Self.connect(chain, to: engine.mainMixerNode, in: engine, format: format)
             engine.mainMixerNode.installTap(onBus: 0, bufferSize: AVAudioFrameCount(SpectrumAnalyzer.fftSize), format: nil) { buffer, _ in
-                // Only the deck playing the current song feeds the visualizer.
+                // Every deck reports its level (the two waveforms show a mix blending); only the deck
+                // playing the current song feeds the visualizer.
+                if let channels = buffer.floatChannelData {
+                    let frames = Int(buffer.frameLength)
+                    let channelCount = Int(buffer.format.channelCount)
+                    var sum: Float = 0
+                    var count = 0
+                    // Every fourth sample is plenty for a level and keeps the audio thread cheap.
+                    for frame in stride(from: 0, to: frames, by: 4) {
+                        for channel in 0..<channelCount {
+                            let sample = channels[channel][frame]
+                            sum += sample * sample
+                        }
+                        count += channelCount
+                    }
+                    if count > 0, buffer.format.sampleRate > 0 {
+                        level.push((sum / Float(count)).squareRoot(), seconds: Float(frames) / Float(buffer.format.sampleRate))
+                    }
+                }
                 if gate.isOpen { analyzer.process(buffer) }
             }
         }
@@ -801,6 +1006,45 @@ final class Deck: @unchecked Sendable {
 }
 
 /// A flag read on the audio thread: whether a deck's tap feeds the analyzer.
+/// A short history of a deck's loudness, written on the audio thread and read by the UI.
+final class LevelTap: @unchecked Sendable {
+    /// One tap buffer: its loudness (RMS) and how long it lasted.
+    struct Sample: Sendable {
+        var level: Float
+        var seconds: Float
+    }
+
+    /// A fixed ring written from the audio thread: no allocation or moving of elements there,
+    /// and os_unfair_lock hands the writer's priority to whoever holds it (the UI reader).
+    private var lock = os_unfair_lock_s()
+    private static let capacity = 64
+    private var ring = [Sample](repeating: Sample(level: 0, seconds: 0), count: LevelTap.capacity)
+    /// How many samples were ever written (the ring keeps the last 64 of them).
+    private var written = 0
+
+    func push(_ level: Float, seconds: Float) {
+        os_unfair_lock_lock(&lock)
+        ring[written % Self.capacity] = Sample(level: level, seconds: max(seconds, 0))
+        written &+= 1
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Oldest first, at most 64 samples.
+    func snapshot() -> [Sample] {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let count = min(written, Self.capacity)
+        return (0..<count).map { ring[(written - count + $0) % Self.capacity] }
+    }
+
+    /// Forgets the history (a deck that stopped should not keep showing its last bars).
+    func reset() {
+        os_unfair_lock_lock(&lock)
+        written = 0
+        os_unfair_lock_unlock(&lock)
+    }
+}
+
 final class TapGate: @unchecked Sendable {
     private let lock = NSLock()
     private var open = false

@@ -1,0 +1,176 @@
+import Foundation
+
+/// Finds a song's tempo and beat phase from its samples.
+///
+/// The onset envelope is spectral flux (a 512-sample FFT every 128 samples at ~11 kHz): rises in the spectrum
+/// mark hits, while held notes and decays do not. Tempo is scored by autocorrelation times the Fourier magnitude
+/// at the exact candidate rate (which rules out the common 1.5x error) with a mild prior around 132 BPM.
+/// Tempo stays octave-ambiguous; MixPlanner resolves the octave between two songs when mixing.
+public enum TempoEstimator {
+    public struct Options: Sendable {
+        public var minBPM = 60.0
+        public var maxBPM = 200.0
+        public var preferredRange = 70.0...180.0
+        /// Window and hop in samples of the decimated (~11 kHz) signal.
+        public var frameSize = 256
+        public var hopSize = 64
+        public init() {}
+    }
+
+    public static func estimate(samples: [Float], sampleRate: Double, options: Options = Options()) -> BeatGrid? {
+        guard sampleRate > 0, options.frameSize >= 64, options.hopSize > 0,
+              samples.count > options.frameSize else { return nil }
+
+        let decimation = max(1, Int(sampleRate / 11_025))
+        let rate = sampleRate / Double(decimation)
+        let total = samples.count / decimation
+        let size = min(options.frameSize, 1_024)
+        let hop = min(max(1, options.hopSize), size / 2)
+        let frames = (total - size) / hop + 1
+        guard frames >= 32 else { return nil }
+
+        var mono = [Double](repeating: 0, count: total)
+        for i in 0..<total {
+            var sum = 0.0
+            for j in 0..<decimation { sum += Double(samples[i * decimation + j]) }
+            mono[i] = sum / Double(decimation)
+        }
+
+        // 1. Spectral flux: how much each frequency bin rose since the previous frame.
+        var onset = [Double](repeating: 0, count: frames)
+        var previous = [Double](repeating: 0, count: size / 2)
+        var real = [Double](repeating: 0, count: size)
+        var imag = [Double](repeating: 0, count: size)
+        for frame in 0..<frames {
+            for i in 0..<size {
+                let window = 0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(size - 1))
+                real[i] = mono[frame * hop + i] * window
+                imag[i] = 0
+            }
+            FFT.transform(real: &real, imag: &imag)
+            var flux = 0.0
+            for bin in 1..<(size / 2) {
+                let magnitude = (real[bin] * real[bin] + imag[bin] * imag[bin]).squareRoot()
+                let rise = magnitude - previous[bin]
+                if rise > 0 { flux += rise }
+                previous[bin] = magnitude
+            }
+            onset[frame] = flux
+        }
+
+        // Remove the local floor so a continuously loud track does not look like a series of beats.
+        var flattened = [Double](repeating: 0, count: frames)
+        for i in 0..<frames {
+            let from = max(0, i - 12), to = min(frames - 1, i + 12)
+            var sum = 0.0
+            for j in from...to { sum += onset[j] }
+            flattened[i] = max(0, onset[i] - sum / Double(to - from + 1))
+        }
+        guard let peak = flattened.max(), peak > 0 else { return nil }
+        onset = flattened.map { $0 / peak }
+        var smoothed = onset
+        for i in 1..<(frames - 1) { smoothed[i] = (onset[i - 1] + 2 * onset[i] + onset[i + 1]) / 4 }
+        onset = smoothed
+        let mean = onset.reduce(0, +) / Double(frames)
+        let centered = onset.map { $0 - mean }
+
+        // 2. Autocorrelation and Fourier magnitude at every candidate lag.
+        let framesPerSecond = rate / Double(hop)
+        let lagMin = max(2, Int((60 * framesPerSecond / options.maxBPM).rounded()))
+        let lagMax = max(lagMin + 2, Int((60 * framesPerSecond / options.minBPM).rounded()))
+        let maxLag = min(frames - 2, lagMax * 2 + 2)
+        guard maxLag > lagMin else { return nil }
+        var autocorrelation = [Double](repeating: 0, count: maxLag + 1)
+        for lag in 1...maxLag {
+            var sum = 0.0
+            for i in 0..<(frames - lag) { sum += centered[i] * centered[i + lag] }
+            autocorrelation[lag] = sum / Double(frames - lag)
+        }
+        func fourier(_ lag: Int) -> Double {
+            guard lag >= 2 else { return 0 }
+            let angle = 2 * Double.pi / Double(lag)
+            let stepReal = cos(angle), stepImag = sin(angle)
+            var waveReal = 1.0, waveImag = 0.0
+            var realPart = 0.0, imagPart = 0.0
+            for i in 0..<frames {
+                realPart += centered[i] * waveReal
+                imagPart += centered[i] * waveImag
+                let next = waveReal * stepReal - waveImag * stepImag
+                waveImag = waveReal * stepImag + waveImag * stepReal
+                waveReal = next
+            }
+            return (realPart * realPart + imagPart * imagPart).squareRoot() / Double(frames)
+        }
+
+        func bpm(forLag lag: Double) -> Double { 60 * framesPerSecond / lag }
+        var bestLag = Double(lagMin)
+        var bestScore = -Double.infinity
+        var scores = [Double](repeating: 0, count: maxLag + 1)
+        // Short audio cannot hold the slowest tempo's lag: never search past what was measured.
+        let searchMaxLag = min(lagMax, maxLag)
+        guard searchMaxLag > lagMin else { return nil }
+        for lag in lagMin...searchMaxLag {
+            let tempo = bpm(forLag: Double(lag))
+            let strength = max(0, autocorrelation[lag])
+            // A strong exact-rate Fourier component rejects half/double-and-a-half tempo mistakes.
+            var score = strength * (0.25 + fourier(lag).squareRoot())
+            if lag * 2 <= maxLag { score += 0.35 * max(0, autocorrelation[lag * 2]) }
+            let half = max(2, lag / 2)
+            score += 0.25 * max(0, autocorrelation[half])
+            score *= exp(-0.5 * pow(log(tempo / 132) / 0.8, 2)) // gentle prior, not a lock to 132
+            scores[lag] = score
+            if score > bestScore { bestScore = score; bestLag = Double(lag) }
+        }
+        guard bestScore > 0 else { return nil }
+
+        // Sub-frame accuracy: fit a parabola through the peak and its neighbours.
+        let peakLag = Int(bestLag)
+        if peakLag > 1, peakLag < maxLag {
+            let a = scores[peakLag - 1], b = scores[peakLag], c = scores[peakLag + 1]
+            let denominator = a - 2 * b + c
+            if abs(denominator) > 1e-12 { bestLag += 0.5 * (a - c) / denominator }
+        }
+
+        // Fold the octave into the preferred range.
+        var lag = bestLag
+        var tempo = bpm(forLag: lag)
+        while tempo < options.preferredRange.lowerBound, tempo * 2 <= options.preferredRange.upperBound {
+            tempo *= 2; lag /= 2
+        }
+        while tempo > options.preferredRange.upperBound, tempo / 2 >= options.preferredRange.lowerBound {
+            tempo /= 2; lag *= 2
+        }
+        guard tempo >= options.minBPM, tempo <= options.maxBPM, lag > 1 else { return nil }
+
+        // 3. Beat phase: slide a comb of the tempo's period over the onsets and keep the best fit.
+        // Quarter-frame steps with interpolation keep the phase accurate even with a coarse hop.
+        func combScore(_ phase: Double) -> Double {
+            var score = 0.0
+            var index = phase
+            while index < Double(frames - 1) {
+                let whole = Int(index)
+                let fraction = index - Double(whole)
+                score += onset[whole] * (1 - fraction) + onset[whole + 1] * fraction
+                index += lag
+            }
+            return score
+        }
+        let periodSteps = max(4, Int(lag.rounded()) * 4)
+        var bestQuarter = 0
+        var bestPhaseScore = -Double.infinity
+        for offset in 0..<periodSteps {
+            let score = combScore(Double(offset) / 4)
+            if score > bestPhaseScore { bestPhaseScore = score; bestQuarter = offset }
+        }
+
+        let sorted = scores[lagMin...searchMaxLag].sorted()
+        let median = sorted[sorted.count / 2]
+        let confidence = max(0, min(1, (bestScore - median) / (abs(bestScore) + 1e-9)))
+        // A hit is strongest when it sits at the centre of the FFT window, so the frame index is early
+        // by half a window; put the beat back at the hit's actual time.
+        let timestampOffset = Double(size) / (2 * rate)
+        return BeatGrid(bpm: (tempo * 100).rounded() / 100,
+                        firstBeat: Double(bestQuarter) / 4 / framesPerSecond + timestampOffset,
+                        confidence: (confidence * 100).rounded() / 100)
+    }
+}

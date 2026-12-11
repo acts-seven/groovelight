@@ -1,4 +1,5 @@
 import AVFAudio
+import BeatKit
 import Foundation
 import Testing
 @testable import LibraryKit
@@ -90,6 +91,103 @@ struct PlaybackTests {
         #expect(end > 4.5 && end < 5.6, "stopped at \(end) s")
         #expect(finished == [0, 1])
         #expect(player.lastError == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func decksFeedTheWaveforms() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-levels-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(3, albums: ["X"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.play(items)
+        try await Task.sleep(for: .seconds(1))
+        let levels = player.recentLevels(deck: player.activeDeckIndex)
+        #expect(!levels.isEmpty, "the deck playing should report levels for its waveform")
+        #expect(levels.allSatisfy { $0 >= 0 && $0.isFinite })
+        player.stop()
+        #expect(player.recentLevels(deck: 0).isEmpty && player.recentLevels(deck: 1).isEmpty)
+    }
+
+    @Test func levelTapKeepsTheLatestHistory() {
+        let tap = LevelTap()
+        for i in 0..<100 { tap.push(Float(i), seconds: 0.02) }
+        let values = tap.snapshot()
+        #expect(values.count == 64)
+        #expect(values.first?.level == 36)
+        #expect(values.last?.level == 99)
+        #expect(abs(values.reduce(0) { $0 + $1.seconds } - 1.28) < 1e-5)
+        tap.reset()
+        #expect(tap.snapshot().isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func mixNextNowStartsTheOverlapImmediately() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-mixnow-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(4, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.crossfadeDuration = 1.5
+        player.beatmatchEnabled = true
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(500))
+        player.mixNextNow()
+        #expect(player.isMixing)
+        #expect(player.queue.current?.id == 1) // the queue hands over when the overlap starts
+        for _ in 0..<60 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(!player.isMixing)
+        #expect(player.state == .playing)
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func mixCommandWorksWithCrossfadeOff() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-mixoff-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(4, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        // Crossfade off: the explicit command still uses a 30 s length, clipped to the song's remaining time.
+        player.crossfadeDuration = 0
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        player.mixNextNow()
+        #expect(player.isMixing)
+        for _ in 0..<100 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(!player.isMixing)
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(2))) func thirtySecondBeatmatchedMixToNextTrack() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-30mix-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tracks = try Self.tones(60, albums: ["X", "Y"], in: directory)
+        // Measured grids: phase-aligned downbeats at 0.2 s, 120 BPM, matching keys not needed for the mix.
+        let items = tracks.enumerated().map { index, item in
+            var copy = item
+            copy.bpm = 120
+            copy.beatPhase = 0.2
+            copy.musicalKey = MusicalKey(tonic: 9, isMinor: index == 0)
+            return copy
+        }
+        let player = PlaybackController()
+        player.volume = 0
+        player.crossfadeDuration = 30
+        player.beatmatchEnabled = true
+        player.bassSwapEnabled = true
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(700))
+        let started = ContinuousClock.now
+        player.mixNextNow()
+        #expect(player.isMixing)
+        #expect(player.queue.current?.id == 1)
+        try await Task.sleep(for: .seconds(5))
+        let progress = player.mixProgress
+        #expect(progress > 0.1 && progress < 0.3, "progress after 5 s is \(progress)")
+        for _ in 0..<800 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        let elapsed = ContinuousClock.now - started
+        #expect(!player.isMixing)
+        #expect(elapsed > .seconds(28) && elapsed < .seconds(35))
+        #expect(player.state == .playing)
+        player.stop()
     }
 
     @Test(.timeLimit(.minutes(1))) func keepsAlbumsGaplessWithCrossfadeOn() async throws {

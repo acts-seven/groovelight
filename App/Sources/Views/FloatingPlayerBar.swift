@@ -1,3 +1,4 @@
+import Foundation
 import LibraryKit
 import PlayerCore
 import SwiftUI
@@ -89,6 +90,14 @@ struct TransportControls: View {
                     }
                 }
             }
+            if density != .compact {
+                BarButton(systemImage: "infinity",
+                          help: player.isAutomixing ? "Stop Automix" : "Start Automix",
+                          isOn: player.isAutomixing) {
+                    model.player.isAutomixing.toggle()
+                    UserDefaults.standard.set(model.player.isAutomixing, forKey: PlaybackPrefs.autoMix)
+                }
+            }
         }
     }
 }
@@ -99,13 +108,11 @@ private struct NowPlayingSummary: View {
     var isHovering: Bool
     var density: FloatingPlayerBar.Density
     @Environment(AppModel.self) private var model
-    @State private var scrubValue: Double?
     @State private var track: Track?
 
     var body: some View {
         let player = model.player
         let item = player.current
-        let time = scrubValue ?? player.currentTime
         HStack(spacing: 12) {
             Button {
                 withAnimation(.smooth) { model.isShowingNowPlaying = true }
@@ -123,6 +130,13 @@ private struct NowPlayingSummary: View {
                     Text(item?.title ?? "Not Playing")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(item == nil ? .secondary : .primary)
+                    if density != .compact, let tempo = item?.bpm, tempo > 0 {
+                        // Tempo and Camelot key, once Detect BPM & Key (or the background job) measured them.
+                        Text("\(Int(tempo.rounded()))" + (item?.musicalKey.map { " · \($0.camelot)" } ?? ""))
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.brand)
+                            .help("Tempo and key (Camelot)")
+                    }
                     if density != .compact, let track, track.id == item?.id, track.audioSpec.tier.hasBadge {
                         AudioQualityButton(track: track, showsText: false, isMini: true)
                     }
@@ -145,28 +159,9 @@ private struct NowPlayingSummary: View {
                 }
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    if density != .compact {
-                        Text(item == nil ? "" : formatDuration(time))
-                            .frame(width: 38, alignment: .trailing)
-                    }
-                    ScrubBar(value: time, duration: max(player.duration, 1), isActive: isHovering && item != nil) { value, done in
-                        if done {
-                            player.seek(to: value)
-                            scrubValue = nil
-                        } else {
-                            scrubValue = value
-                        }
-                    }
-                    .frame(height: 10)
-                    .disabled(item == nil)
-                    if density != .compact {
-                        Text(item == nil ? "" : "-" + formatDuration(max(0, player.duration - time)))
-                            .frame(width: 38, alignment: .leading)
-                    }
-                }
-                .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(.secondary)
+                // The moving parts are their own view: the clock tick (every 250 ms) redraws only this row,
+                // not the artwork, titles, buttons or the glass bar around them.
+                PlaybackProgressRow(item: item, isHovering: isHovering, density: density)
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity)
@@ -184,6 +179,43 @@ private struct NowPlayingSummary: View {
             guard let id else { return nil }
             return try Track.fetchOne(db, key: id)
         }) { track = $0 }
+    }
+}
+
+/// The elapsed / remaining labels and the scrubber: the only part of the player bar that follows the song's position
+/// (redrawn by the 250 ms clock tick; everything else stays still).
+private struct PlaybackProgressRow: View {
+    var item: PlayableItem?
+    var isHovering: Bool
+    var density: FloatingPlayerBar.Density
+    @Environment(AppModel.self) private var model
+    @State private var scrubValue: Double?
+
+    var body: some View {
+        let player = model.player
+        let time = scrubValue ?? player.currentTime
+        HStack(spacing: 8) {
+            if density != .compact {
+                Text(item == nil ? "" : formatDuration(time))
+                    .frame(width: 38, alignment: .trailing)
+            }
+            ScrubBar(value: time, duration: max(player.duration, 1), isActive: isHovering && item != nil) { value, done in
+                if done {
+                    player.seek(to: value)
+                    scrubValue = nil
+                } else {
+                    scrubValue = value
+                }
+            }
+            .frame(height: 10)
+            .disabled(item == nil)
+            if density != .compact {
+                Text(item == nil ? "" : "-" + formatDuration(max(0, player.duration - time)))
+                    .frame(width: 38, alignment: .leading)
+            }
+        }
+        .font(.system(size: 10).monospacedDigit())
+        .foregroundStyle(.secondary)
     }
 }
 
@@ -207,7 +239,7 @@ private struct PlayerTools: View {
                 }
                 BarButton(systemImage: "forward.fill", help: "Next" + model.shortcuts.hint(.next), size: 15) { player.next() }
             }
-            PlaybackExtras()
+            PlaybackExtras(density: density)
             // Lyrics open in the side panel, like Up Next (Now Playing keeps its own lyrics button). The compact bar has
             // room for one of the two: the button of the panel that is open, so it can still be closed from here.
             if density != .compact || model.isShowingLyricsPanel {
@@ -226,10 +258,28 @@ private struct PlayerTools: View {
 
 /// Shown in the bar only while active: the playback speed when it is not normal, and the sleep timer. Each opens a menu.
 private struct PlaybackExtras: View {
+    var density: FloatingPlayerBar.Density
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let player = model.player
+        // Full and medium bars have room; the compact one drops it like the other extras.
+        if density != .compact, player.current != nil {
+            DeckWaveforms()
+        }
+        BarButton(systemImage: "arrow.triangle.merge", help: "Mix This Next" + model.shortcuts.hint(.mixNext)) {
+            model.isShowingMixSuggestions = true
+        }
+        if player.isMixing {
+            // How far through the overlap, and how much the incoming song is pitched.
+            let length = player.mixDisplay?.length ?? player.crossfadeDuration
+            let ratio = (player.mixDisplay?.tempoRatio ?? 1) - 1
+            Text("MIX \(formatDuration(player.mixProgress * length / max(Double(player.rate), 0.5)))"
+                 + (abs(ratio) > 0.0005 ? String(format: " · %+.1f%%", ratio * 100) : ""))
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Color.brand)
+                .help("Beat-matched mix in progress" + (abs(ratio) > 0.0005 ? ": the next song is pitched \(String(format: "%+.1f", ratio * 100))%" : ""))
+        }
         if player.rate != 1, !player.bitPerfect {
             Menu {
                 ForEach(PlaybackPrefs.speeds, id: \.self) { speed in

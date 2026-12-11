@@ -3,6 +3,13 @@ import GRDB
 
 /// One listen: a song played (all the way, partly, or skipped) on this computer, a device, or Last.fm. Home's picks,
 /// playlists and charts are worked out from these.
+public extension LibraryDatabase {
+    /// Whether anything was ever played (one row is enough: no aggregation).
+    static func hasListeningHistory(_ db: Database) throws -> Bool {
+        try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM listen)") ?? false
+    }
+}
+
 public struct Listen: Codable, Hashable, Sendable, FetchableRecord, MutablePersistableRecord {
     public static let databaseTableName = "listen"
 

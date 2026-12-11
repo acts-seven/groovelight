@@ -1,4 +1,5 @@
 import AppKit
+import BeatKit
 import Foundation
 import LibraryKit
 import Observation
@@ -31,10 +32,14 @@ enum SidebarItem: Hashable {
 @Observable
 final class AppModel {
     let database: LibraryDatabase
+    /// Mirrors favourites to Music.app, so they still reach the iPhone.
+    let appleMusic: AppleMusicBridge
     let artwork: ArtworkCache
     let player = PlaybackController()
     /// The user's cassettes for Now Playing's cassette skin.
     let cassettes = CassetteStore(folder: CassetteStore.defaultFolder())
+    /// The chosen color theme, shared by every window.
+    let themes = ThemeStore()
     let equalizer: EqualizerStore
     /// Home's picks of the day.
     let home: HomeStore
@@ -108,6 +113,10 @@ final class AppModel {
     /// Bumped to move the keyboard focus to the toolbar search field.
     private(set) var searchFocusRequest = 0
     var isShowingNowPlaying = false
+    /// The "Mix this next" sheet: songs that fit the current song's tempo and key.
+    var isShowingMixSuggestions = false
+    /// Song whose beat grid is being corrected by hand.
+    var gridEditorTrack: Track?
     /// What the right side panel shows, nil when it is closed.
     var sidePanel: SidePanel?
 
@@ -140,6 +149,7 @@ final class AppModel {
     private(set) var sleepTimer: SleepTimer!
     /// Measures songs without ReplayGain tags for volume normalization.
     private(set) var loudness: LoudnessStore!
+    private(set) var tempo: TempoStore!
     /// The command line tool's requests (`groovelight`).
     @ObservationIgnored private(set) var control: ControlService!
     /// The app's model, for the app delegate (files opened with the app).
@@ -168,6 +178,7 @@ final class AppModel {
         } catch {
             fatalError("Could not open the library database: \(error)")
         }
+        appleMusic = AppleMusicBridge(database: database)
         scanner = LibraryScanner(database: database, artwork: artwork)
         equalizer = EqualizerStore(player: player)
         // The volume of the last session.
@@ -184,6 +195,7 @@ final class AppModel {
             // Unmeasured songs about to play are measured first, so their level is right next time.
             if self.player.normalization != .off, item.trackGain == nil {
                 self.loudness.prioritize([item.id] + (self.player.queue.nextForAutoAdvance.map { [$0.id] } ?? []))
+                self.tempo.prioritize([item.id] + (self.player.queue.nextForAutoAdvance.map { [$0.id] } ?? []))
             }
         }
         player.onItemFinished = { [weak self] item, listened in
@@ -196,14 +208,24 @@ final class AppModel {
         ArtworkLoader.shared.cache = artwork
 
         sync = LibrarySync(model: self, scanner: scanner)
+#if DEBUG
+        // Scripted setup: open with -GLAddFolder /path/to/music to add and scan a large library without the panel.
+        if let index = CommandLine.arguments.firstIndex(of: "-GLAddFolder"), index + 1 < CommandLine.arguments.count {
+            addLibraryFolder(URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+        }
+#endif
+
         metadata.sync = sync
         lastfm = LastFMStore(database: database)
         sleepTimer = SleepTimer(player: player)
         loudness = LoudnessStore(database: database)
         loudness.isPlaying = { [weak self] in self?.player.state == .playing }
+        tempo = TempoStore(database: database)
+        tempo.isPlaying = { [weak self] in self?.player.state == .playing }
         PlaybackPrefs.register()
         PlaybackPrefs.apply(to: player)
         loudness.setEnabled(player.normalization != .off)
+        tempo.setEnabled(UserDefaults.standard.bool(forKey: PlaybackPrefs.tempoAnalysis))
         backup = BackupManager(model: self)
         files = FilesStore(model: self)
         playlistFiles = PlaylistTransfer(model: self)
@@ -392,7 +414,9 @@ final class AppModel {
                      albumKey: track.albumKey,
                      // ReplayGain tags first, otherwise the measured loudness.
                      trackGain: track.replayGainTrackGain ?? track.loudness.map(LoudnessMeter.gain(forLoudness:)),
-                     albumGain: track.replayGainAlbumGain, bitDepth: track.bitDepth)
+                     albumGain: track.replayGainAlbumGain, bitDepth: track.bitDepth, bpm: track.bpm.map(Double.init),
+                     beatPhase: track.beatPhase, beatsPerBar: track.beatsPerBar, barsPerPhrase: track.barsPerPhrase,
+                     musicalKey: track.keyTonic.map { MusicalKey(tonic: $0, isMinor: track.keyMinor ?? false) })
     }
 
     func play(_ tracks: [Track], startAt index: Int = 0, shuffle: Bool = false, position: TimeInterval = 0) {
@@ -602,10 +626,45 @@ final class AppModel {
         _ = try? database.recordListen(trackId: item.id, startedAt: .now.addingTimeInterval(-seconds), listened: seconds)
     }
 
+    /// Measures a song's tempo from its audio and stores it, for beat-matched crossfades.
+    func detectBPM(for track: Track) {
+        // Manual detection counts too, so the background job leaves this song alone.
+        guard let id = track.id else { return }
+        let url = track.url
+        Task { [database] in
+            let analysis = try? await Task.detached(priority: .utility) {
+                try TempoAnalyzer.analyzeDetailed(url: url, start: track.startTime, end: track.endTime)
+            }.value
+            if let analysis { try? database.setAnalysis(analysis, trackId: id) }
+        }
+    }
+
+    /// Saves a hand-corrected grid (tap tempo, nudge, half/double), keeping the detected key.
+    func saveGrid(for track: Track, bpm: Double, phase: Double) {
+        guard let id = track.id else { return }
+        let grid = BeatGrid(bpm: bpm, firstBeat: max(0, phase),
+                            beatsPerBar: track.beatsPerBar ?? 4, barsPerPhrase: track.barsPerPhrase ?? 8)
+        try? database.setGrid(grid, trackId: id)
+    }
+
+    /// Re-measures songs that already have a BPM tag so they also get a beat phase and a key.
+    /// Runs in the background, pausing while music plays; a few hours for a very large library.
+    func reanalyzeForBeatmatch() {
+        Task { [database] in
+            try? database.clearTempoForReanalysis()
+            tempo.setEnabled(true)
+        }
+    }
+
     func toggleLoved(_ track: Track) {
         guard let id = track.id else { return }
-        try? database.setLoved(!track.isLoved, trackId: id)
-        lastfm.lovedChanged(trackIds: [id], loved: !track.isLoved)
+        let loved = !track.isLoved
+        try? database.setLoved(loved, trackId: id)
+        lastfm.lovedChanged(trackIds: [id], loved: loved)
+        // Apple Music owns favourites for the iPhone: mirror this change without blocking the UI.
+        if let path = try? database.path(forTrackId: id) {
+            Task { await appleMusic.setFavorite(path: path, loved: loved) }
+        }
     }
 
     // MARK: - Playlists

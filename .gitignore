@@ -8,3 +8,6 @@ xcuserdata/
 .claude/
 CLAUDE.md
 graphify-out/
+build-release/
+dist/
+*.dmg

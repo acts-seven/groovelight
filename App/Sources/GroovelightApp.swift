@@ -1,3 +1,4 @@
+import Foundation
 import PlayerCore
 import SwiftUI
 import Visualizers
@@ -5,7 +6,15 @@ import Visualizers
 @main
 struct GroovelightApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
-    @State private var model = AppModel()
+    @State private var model: AppModel
+
+    init() {
+        let model = AppModel()
+        // AppModel's init applies the saved playback settings (PlaybackPrefs.apply). Automix is a switch on the
+        // player itself, so it is restored from the same stored preference here.
+        model.player.isAutomixing = UserDefaults.standard.bool(forKey: PlaybackPrefs.autoMix)
+        _model = State(initialValue: model)
+    }
 
     var body: some Scene {
         // One library window, like Music. The principal role keeps what a WindowGroup window has (full screen, its own
@@ -13,6 +22,7 @@ struct GroovelightApp: App {
         Window("Groovelight", id: "main") {
             ContentView()
                 .environment(model)
+                .environment(model.themes)
                 .tint(.brand)
                 .frame(minWidth: 960, minHeight: 600)
         }
@@ -29,6 +39,7 @@ struct GroovelightApp: App {
         WindowGroup("Visualizer", id: WindowID.visualizer, for: String.self) { _ in
             VisualizerScreen()
                 .environment(model)
+                .environment(model.themes)
                 .tint(.brand)
         } defaultValue: {
             WindowID.visualizerValue
@@ -39,6 +50,7 @@ struct GroovelightApp: App {
         Window("Cassettes", id: WindowID.cassettes) {
             CassettesWindow()
                 .environment(model)
+                .environment(model.themes)
                 .tint(.brand)
         }
         .defaultSize(width: 420, height: 560)
@@ -48,6 +60,7 @@ struct GroovelightApp: App {
         Window("Equalizer", id: WindowID.equalizer) {
             EqualizerView()
                 .environment(model)
+                .environment(model.themes)
                 .tint(.brand)
         }
         .windowResizability(.contentSize)
@@ -58,6 +71,7 @@ struct GroovelightApp: App {
             MiniPlayerView()
                 .menuBarGlass()
                 .environment(model)
+                .environment(model.themes)
                 .tint(.brand)
         } label: {
             // The app icon's note as a template image: the menu bar tints it for light and dark.
@@ -69,6 +83,7 @@ struct GroovelightApp: App {
         Settings {
             SettingsView()
                 .environment(model)
+                .environment(model.themes)
                 .tint(.brand)
         }
     }
@@ -218,6 +233,13 @@ struct PlayerCommands: Commands {
             Button("Go to Current Song") { model.goToCurrentSong() }
                 .shortcut(.goToCurrentSong, shortcuts)
                 .disabled(model.player.current == nil)
+            Button("Mix to Next Now") { model.player.mixNextNow() }
+                .shortcut(.mixNow, shortcuts)
+                .disabled(model.player.current == nil || model.player.queue.upcoming.first == nil)
+            Button(model.player.isAutomixing ? "Stop Automix" : "Start Automix") {
+                model.player.isAutomixing.toggle()
+                UserDefaults.standard.set(model.player.isAutomixing, forKey: PlaybackPrefs.autoMix)
+            }
         }
         CommandGroup(after: .sidebar) {
             Divider()
@@ -261,6 +283,8 @@ struct PlayerCommands: Commands {
                 .shortcut(.lyrics, shortcuts)
             Button("Up Next") { model.toggleUpNext() }
                 .shortcut(.upNext, shortcuts)
+            Button("Mix This Next") { model.isShowingMixSuggestions = true }
+                .shortcut(.mixNext, shortcuts)
             Divider()
             Button("Show Visualizer") { openWindow.visualizer() }
                 .shortcut(.visualizer, shortcuts)

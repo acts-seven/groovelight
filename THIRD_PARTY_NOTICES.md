@@ -21,6 +21,9 @@ Groovelight is licensed under the GNU General Public License v3.0 (see `LICENSE`
 | [LAME](https://lame.sourceforge.io) | MP3 encoding (bundled by SFBAudioEngine) | LGPL-2.0 or later |
 | [TTA](https://sourceforge.net/projects/tta/) | True Audio decoding | LGPL-3.0 |
 
+SFBAudioEngine is built from the copy in `GroovelightKit/Vendor/SFBAudioEngine`, which carries one
+local crash fix (an empty ID3v2 RVA2 channel list); see `GroovelightKit/Vendor/SFBAudioEngine/README.md`.
+
 The LGPL libraries are separate dynamic frameworks inside `Groovelight.app/Contents/Frameworks` (TagLib is compiled from source); their source is available at the links above, and Groovelight's own source is this repository.
 
 ## Windows app

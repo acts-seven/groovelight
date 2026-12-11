@@ -348,6 +348,12 @@ private struct EditingSheets: ViewModifier {
     private var smartPlaylist: Binding<AppModel.SmartEditorRequest?> {
         Binding(get: { model.smartPlaylistEditor }, set: { model.smartPlaylistEditor = $0 })
     }
+    private var mix: Binding<Bool> {
+        Binding(get: { model.isShowingMixSuggestions }, set: { model.isShowingMixSuggestions = $0 })
+    }
+    private var grid: Binding<Track?> {
+        Binding(get: { model.gridEditorTrack }, set: { model.gridEditorTrack = $0 })
+    }
 
     func body(content: Content) -> some View {
         content
@@ -356,6 +362,8 @@ private struct EditingSheets: ViewModifier {
             .sheet(item: info) { GetInfoSheet(tracks: $0.tracks) }
             .sheet(item: playlist) { EditPlaylistSheet(playlist: $0.playlist) }
             .sheet(item: smartPlaylist) { SmartPlaylistEditor(playlist: $0.playlist) }
+            .sheet(isPresented: mix) { MixSuggestionsView() }
+            .sheet(item: grid) { BeatGridEditorView(track: $0) }
     }
 }
 

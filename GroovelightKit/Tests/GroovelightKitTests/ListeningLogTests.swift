@@ -56,12 +56,19 @@ struct ListeningLogTests {
         let played = Date(timeIntervalSince1970: 1_700_000_000)
         try queue.write { db in
             try db.execute(sql: "INSERT INTO libraryRoot (id, path, bookmark, addedAt) VALUES (1, '/m', x'', '2020-01-01')")
-            var track = LibraryDatabaseTests.makeTrack(rootId: 1, "Airbag", artist: "Radiohead", album: "OK Computer", number: 1)
-            track.playCount = 7
-            track.lastPlayedAt = played
-            try track.insert(db)
-            var never = LibraryDatabaseTests.makeTrack(rootId: 1, "Lucky", artist: "Radiohead", album: "OK Computer", number: 11)
-            try never.insert(db)
+            // Insert with the schema of that era: Track now has beat/key columns added by later migrations.
+            func insertOldRow(_ title: String, number: Int, plays: Int, last: Date?) throws {
+                try db.execute(sql: """
+                    INSERT INTO track (rootId, path, fileSize, modifiedAt, title, artist, album, albumKey,
+                                       duration, dateAdded, playCount, lastPlayedAt)
+                    VALUES (1, ?, 1, ?, ?, 'Radiohead', 'OK Computer', ?, 180, ?, ?, ?)
+                    """, arguments: ["/m/\(number) \(title).flac", Date.now, title,
+                                     Track.makeAlbumKey(album: "OK Computer", albumArtist: nil,
+                                                        artist: "Radiohead", isCompilation: false),
+                                     Date.now, plays, last])
+            }
+            try insertOldRow("Airbag", number: 1, plays: 7, last: played)
+            try insertOldRow("Lucky", number: 11, plays: 0, last: nil)
         }
         try migrator.migrate(queue)
         let rows = try queue.read { try Listen.fetchAll($0) }

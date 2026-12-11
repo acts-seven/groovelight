@@ -1,3 +1,4 @@
+import BeatKit
 import Foundation
 
 /// Something the player can play. Kept independent of the library database.
@@ -21,10 +22,20 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
     public var albumGain: Double?
     /// Bits per sample of the file (nil for lossy formats), to tell whether the device takes them whole.
     public var bitDepth: Int?
+    /// Beats per minute, when known, for a beat-matched crossfade.
+    public var bpm: Double?
+    /// Where the first beat falls, and the bar/phrase length: measured with Detect BPM (a BPM tag has no phase).
+    public var beatPhase: TimeInterval?
+    public var beatsPerBar: Int?
+    public var barsPerPhrase: Int?
+    /// Detected musical key, for harmonic "Mix this next" suggestions.
+    public var musicalKey: MusicalKey?
 
     public init(id: Int64, url: URL, title: String, artist: String, album: String, duration: TimeInterval, artworkURL: URL? = nil,
                 startTime: TimeInterval? = nil, endTime: TimeInterval? = nil, sampleRate: Double? = nil, albumKey: String? = nil,
-                trackGain: Double? = nil, albumGain: Double? = nil, bitDepth: Int? = nil) {
+                trackGain: Double? = nil, albumGain: Double? = nil, bitDepth: Int? = nil, bpm: Double? = nil,
+                beatPhase: TimeInterval? = nil, beatsPerBar: Int? = nil, barsPerPhrase: Int? = nil,
+                musicalKey: MusicalKey? = nil) {
         self.id = id
         self.url = url
         self.title = title
@@ -39,6 +50,11 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
         self.trackGain = trackGain
         self.albumGain = albumGain
         self.bitDepth = bitDepth
+        self.bpm = bpm
+        self.beatPhase = beatPhase
+        self.beatsPerBar = beatsPerBar
+        self.barsPerPhrase = barsPerPhrase
+        self.musicalKey = musicalKey
     }
 }
 

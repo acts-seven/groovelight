@@ -5,17 +5,47 @@ import SwiftUI
 /// Settings, Playback: crossfade, volume normalization (Sound Check) and playback speed.
 struct PlaybackSettings: View {
     @Environment(AppModel.self) private var model
+    @Environment(ThemeStore.self) private var themes
     @AppStorage(PlaybackPrefs.crossfade) private var crossfade = 0.0
     @AppStorage(PlaybackPrefs.crossfadeSkipsAlbum) private var skipsAlbum = true
+    @AppStorage(PlaybackPrefs.beatmatch) private var beatmatch = false
+    @AppStorage(PlaybackPrefs.bassSwap) private var bassSwap = true
+    @AppStorage(PlaybackPrefs.autoMix) private var autoMix = false
+    @AppStorage(PlaybackPrefs.mixLength) private var mixLength = 30.0
+    @AppStorage(PlaybackPrefs.tempoAnalysis) private var tempoAnalysis = false
     @AppStorage(PlaybackPrefs.normalization) private var normalization = VolumeNormalization.off
     @AppStorage(PlaybackPrefs.rate) private var rate = 1.0
     @AppStorage(PlaybackPrefs.bitPerfect) private var bitPerfect = false
     @AppStorage(PlaybackPrefs.exclusive) private var exclusive = false
     @AppStorage(PlaybackPrefs.readAhead) private var readAhead = false
     @AppStorage(NowPlayingSkin.tapeCueStorageKey) private var tapeCue = true
+    @State private var confirmingReanalysis = false
 
     var body: some View {
         Form {
+            Section {
+                Picker("Theme", selection: Binding(get: { themes.current.id }, set: { id in
+                    if let theme = Theme.builtIns.first(where: { $0.id == id }) { themes.select(theme) }
+                })) {
+                    ForEach(Theme.builtIns) { theme in
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(theme.brand)
+                                .frame(width: 12, height: 12)
+                            Text(theme.name)
+                        }
+                        .tag(theme.id)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+            } header: {
+                Text("Appearance")
+            } footer: {
+                Text("The color of highlights, the player and the waveforms.")
+                    .foregroundStyle(.secondary)
+            }
+
             Section {
                 Toggle("Bit-perfect playback", isOn: $bitPerfect)
                 if bitPerfect {
@@ -43,23 +73,60 @@ struct PlaybackSettings: View {
             Group {
             Section {
                 Toggle("Crossfade songs", isOn: Binding(get: { crossfade > 0 }, set: { crossfade = $0 ? 6 : 0 }))
-                if crossfade > 0 {
-                    LabeledContent("Fade length") {
+                Toggle("Auto-mix every song", isOn: $autoMix)
+                if crossfade > 0 || autoMix {
+                    LabeledContent(autoMix ? "Mix length" : "Fade length") {
                         HStack {
-                            Slider(value: $crossfade, in: 1...12, step: 1)
-                                .frame(width: 220)
-                            Text("\(Int(crossfade)) s")
-                                .monospacedDigit()
-                                .frame(width: 34, alignment: .trailing)
+                            if autoMix {
+                                Slider(value: $mixLength, in: 4...60, step: 1)
+                                    .frame(width: 220)
+                                Text("\(Int(mixLength)) s")
+                                    .monospacedDigit()
+                                    .frame(width: 34, alignment: .trailing)
+                            } else {
+                                Slider(value: $crossfade, in: 1...12, step: 1)
+                                    .frame(width: 220)
+                                Text("\(Int(crossfade)) s")
+                                    .monospacedDigit()
+                                    .frame(width: 34, alignment: .trailing)
+                            }
                         }
                     }
                     Toggle("Keep albums gapless", isOn: $skipsAlbum)
+                    Toggle("Detect BPM in the background", isOn: $tempoAnalysis)
+                    Toggle("Beatmatch the crossfade", isOn: $beatmatch)
+                        .disabled(autoMix)
+                    if beatmatch {
+                        Toggle("Swap bass during the fade", isOn: $bassSwap)
+                            .disabled(autoMix)
+                        let tempo = model.tempo
+                        LabeledContent("Songs without BPM") {
+                            HStack(spacing: 8) {
+                                if tempo?.isRunning == true, (tempo?.measured ?? 0) < (tempo?.total ?? 0) {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Text("\(tempo?.measured ?? 0) of \(tempo?.total ?? 0) detected")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button("Re-measure Library for Beatmatching") { confirmingReanalysis = true }
+                            .help("Measures beat phase and key for songs that already have a BPM tag. Runs in the background, pausing while music plays.")
+                            .alert("Re-measure Library?", isPresented: $confirmingReanalysis) {
+                                Button("Re-measure", role: .destructive) { model.reanalyzeForBeatmatch() }
+                                Button("Cancel", role: .cancel) {}
+                            } message: {
+                                Text("Songs with a BPM tag are measured again so fades can start on a beat and match keys. A large library can take hours of background work.")
+                            }
+                    }
                 }
             } header: {
                 Text("Crossfade")
             } footer: {
-                Text(crossfade > 0
-                     ? "Each song fades into the next over the last seconds. With \"Keep albums gapless\", songs that follow each other on the same album play without a fade, as live albums and mixes are meant to be heard."
+                Text(crossfade > 0 || autoMix
+                     ? (autoMix ? "Auto-mix overlaps every song by the mix length, beatmatched and with a bass swap. Use Mix to Next Now to start an overlap immediately. " : "Each song fades into the next over the last seconds. ")
+                        + (crossfade > 0 ? "With \"Keep albums gapless\", songs that follow each other on the same album play without a fade, as live albums and mixes are meant to be heard. " : "")
+                        + (beatmatch || autoMix ? " Beatmatch pitches the next song to the current one's tempo during the fade. With Detect BPM & Key, the fade starts on the outgoing song's phrase boundary and the incoming song enters on its first downbeat. The bass swap hands the low end over mid-fade. Mix This Next finds songs with a matching tempo and Camelot key." : "")
                      : "Songs follow each other gaplessly.")
                     .foregroundStyle(.secondary)
             }
@@ -122,6 +189,11 @@ struct PlaybackSettings: View {
         .formStyle(.grouped)
         .onChange(of: crossfade) { model.player.crossfadeDuration = crossfade }
         .onChange(of: skipsAlbum) { model.player.crossfadeSkipsSameAlbum = skipsAlbum }
+        .onChange(of: beatmatch) { model.player.beatmatchEnabled = beatmatch }
+        .onChange(of: bassSwap) { model.player.bassSwapEnabled = bassSwap }
+        .onChange(of: autoMix) { _, _ in PlaybackPrefs.apply(to: model.player) }
+        .onChange(of: mixLength) { _, _ in PlaybackPrefs.apply(to: model.player) }
+        .onChange(of: tempoAnalysis) { model.tempo.setEnabled(tempoAnalysis) }
         .onChange(of: normalization) {
             model.player.normalization = normalization
             model.loudness.setEnabled(normalization != .off)

@@ -1,3 +1,4 @@
+import BeatKit
 import LibraryKit
 import MetadataKit
 import PlayerCore
@@ -194,7 +195,8 @@ struct ArtistDetailView: View {
                 // Commons photos have various open licenses: credit and link to the source article.
                 Link("Photo: Wikimedia Commons", destination: url)
                     .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                    // A credit worth reading and following, not decoration.
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -215,7 +217,8 @@ struct ArtistDetailView: View {
                     Text("Looking up artist info…")
                 }
                 .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                // A status message to read, not decoration.
+                .foregroundStyle(.secondary)
             }
             HStack(spacing: 10) {
                 Button { model.play(allTracks) } label: { Label("Play", systemImage: "play.fill") }
@@ -338,6 +341,12 @@ private struct ArtistAlbumSection: View {
     }
 }
 
+/// Token for SongsView's deferred updates: when several lists arrive before the table updates run, only the
+/// newest one is applied, so a queued refill can never overwrite a newer list. Only touched on the main thread.
+private final class SongsUpdateToken: @unchecked Sendable {
+    var generation = 0
+}
+
 struct SongsView: View {
     @Environment(AppModel.self) private var model
     @State private var tracks: [Track] = []
@@ -345,43 +354,79 @@ struct SongsView: View {
     @State private var sortOrder = [KeyPathComparator(\Track.title, comparator: .localizedStandard)]
     /// The order `tracks` is in, to tell a new sort from a library change.
     @State private var shownOrder: [KeyPathComparator<Track>]?
+    /// When the table last took a new list, for coalescing the background analysis's writes.
+    @State private var lastShown = Date.distantPast
+    @State private var updateToken = SongsUpdateToken()
 
     var body: some View {
         Table(tracks, selection: $selection, sortOrder: $sortOrder) {
             TableColumn("") { track in
-                if model.player.current?.id == track.id {
-                    Image(systemName: "speaker.wave.2.fill").foregroundStyle(Color.brand)
-                } else if track.isLoved {
-                    Image(systemName: "heart.fill").foregroundStyle(.pink).font(.caption)
+                // A narrow leading strip: what the row is doing, at a glance.
+                Group {
+                    if model.player.current?.id == track.id {
+                        Image(systemName: "speaker.wave.2.fill").foregroundStyle(Color.brand)
+                    } else if track.isLoved {
+                        Image(systemName: "heart.fill").foregroundStyle(.pink)
+                    }
                 }
+                .font(.system(size: 10))
+                .frame(height: 16)
+                .accessibilityLabel(model.player.current?.id == track.id ? "Playing" : track.isLoved ? "Loved" : "")
             }
-            .width(18)
+            .width(14)
             TableColumn("Title", value: \.title, comparator: .localizedStandard) { track in
-                SongTitleCell(track: track, isSelected: selection.contains(track.id)) { menuTracks(for: track) }
+                SongTitleCell(track: track, isPlaying: model.player.current?.id == track.id,
+                              isSelected: selection.contains(track.id)) { menuTracks(for: track) }
             }
             .width(min: 160, ideal: 280)
-            TableColumn("Artist", value: \.displayArtist, comparator: .localizedStandard)
-                .width(min: 100, ideal: 180)
-            TableColumn("Album", value: \.displayAlbum, comparator: .localizedStandard)
-                .width(min: 100, ideal: 180)
-            TableColumn("Genre") { Text($0.genre ?? "") }
-                .width(min: 60, ideal: 100)
-            TableColumn("Time", value: \.duration) { Text(formatDuration($0.duration)).monospacedDigit() }
-                .width(60)
-            TableColumn("Plays", value: \.playCount) { Text($0.playCount == 0 ? "" : "\($0.playCount)").monospacedDigit() }
-                .width(44)
+            TableColumn("Artist", value: \.displayArtist, comparator: .localizedStandard) { track in
+                Text(track.displayArtist).foregroundStyle(.secondary).lineLimit(1).frame(height: 16)
+            }
+            .width(min: 100, ideal: 180)
+            TableColumn("Album", value: \.displayAlbum, comparator: .localizedStandard) { track in
+                Text(track.displayAlbum).foregroundStyle(.secondary).lineLimit(1).frame(height: 16)
+            }
+            .width(min: 100, ideal: 180)
+            TableColumn("Genre") { track in
+                // Genre is information people scan for; tertiary was too faint on both appearances.
+                Text(track.genre ?? "").foregroundStyle(.secondary).lineLimit(1).frame(height: 16)
+            }
+            .width(min: 60, ideal: 100)
+            TableColumn("Tempo") { track in
+                // BPM and Camelot key together, for mixing at a glance; empty until detected.
+                let key = track.keyTonic.map { MusicalKey(tonic: $0, isMinor: track.keyMinor ?? false) }
+                Text([track.bpm.map(String.init), key?.camelot].compactMap { $0 }.joined(separator: " · "))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(height: 16)
+            }
+            .width(min: 56, ideal: 76)
+            TableColumn("Time", value: \.duration) { track in
+                Text(formatDuration(track.duration)).monospacedDigit().foregroundStyle(.secondary).frame(height: 16)
+            }
+            .width(54)
+            TableColumn("Plays", value: \.playCount) { track in
+                Text(track.playCount == 0 ? "" : "\(track.playCount)").monospacedDigit()
+                    .foregroundStyle(.secondary).frame(height: 16)
+            }
+            .width(40)
             TableColumn("Quality", value: \.qualityRank) { track in
                 let spec = track.audioSpec
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     QualityBadge(tier: spec.tier, isMini: true)
                     Text(spec.compactText)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                        .lineLimit(1)
                 }
-                .help(spec.tier == .standard ? spec.summary : "\(spec.tier.displayName) · \(spec.summary)")
+                .frame(height: 16)
             }
-            .width(min: 150, ideal: 190)
+            .width(min: 130, ideal: 170)
         }
+        // Denser rows than the default table, closer to Music's song list.
+        .font(.system(size: 12))
+        .environment(\.defaultMinListRowHeight, 18)
+        .alternatingRowBackgrounds(.disabled)
         .contextMenu(forSelectionType: Track.ID.self) { ids in
             TrackContextMenu(tracks: tracks.filter { ids.contains($0.id) })
         } primaryAction: { ids in
@@ -398,7 +443,7 @@ struct SongsView: View {
         }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: DebugHitTargets.sortSongs)) { note in
-            sortOrder = switch note.object as? String {
+            let order: [KeyPathComparator<Track>] = switch note.object as? String {
             case "artist": [KeyPathComparator(\Track.displayArtist, comparator: .localizedStandard)]
             case "album": [KeyPathComparator(\Track.displayAlbum, comparator: .localizedStandard)]
             case "time": [KeyPathComparator(\Track.duration)]
@@ -407,6 +452,9 @@ struct SongsView: View {
             case "title-desc": [KeyPathComparator(\Track.title, comparator: .localizedStandard, order: .reverse)]
             default: [KeyPathComparator(\Track.title, comparator: .localizedStandard)]
             }
+            // The notification can arrive while the table processes its own delegate callbacks: change the
+            // sort on the next run loop turn, not inside one.
+            DispatchQueue.main.async { sortOrder = order }
         }
         #endif
     }
@@ -417,24 +465,38 @@ struct SongsView: View {
         return tracks.filter { selection.contains($0.id) }
     }
 
-    /// Shows a fetched list. A new sort empties the table first and fills it on the next update: handed the reordered
-    /// list directly, the table moves every row on its own, which takes AppKit seconds for a thousand songs (each
-    /// moved row's view leaves and rejoins the window). Library changes in the same order update the rows in place.
+    /// Shows a fetched list. The rows are never assigned inside a table delegate callback: the observation can
+    /// deliver while the table lays out its rows, and AppKit warns about the reentrant operation, so the change
+    /// lands on the next run loop turn. A new sort empties the table first and fills it on the turn after: handed
+    /// the reordered list directly, the table moves every row on its own, which takes AppKit seconds for a thousand
+    /// songs (each moved row's view leaves and rejoins the window). Library changes in the same order update the
+    /// rows in place.
     private func show(_ value: [Track]) {
-        defer {
-            #if DEBUG
-            DebugHitTargets.songsUpdates += 1
-            #endif
-        }
+        #if DEBUG
+        DebugHitTargets.songsUpdates += 1
+        #endif
+        updateToken.generation += 1
+        let generation = updateToken.generation
         let isNewOrder = shownOrder != nil && shownOrder != sortOrder
-        shownOrder = sortOrder
-        guard isNewOrder, !tracks.isEmpty else {
-            tracks = value
-            return
-        }
+        let order = sortOrder
         let kept = selection
-        tracks = []
-        DispatchQueue.main.async {
+        // The background analysis rewrites a song every second, and each write delivers a new
+        // 77k-row list. Applying them all would diff the whole table continuously: keep the
+        // newest and apply it at most every few seconds (a sort or an edit still lands).
+        let wait = max(0, 3 - Date.now.timeIntervalSince(lastShown))
+        Task { @MainActor in
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            // A newer list arrived meanwhile: it supersedes this one and any refill it queued.
+            guard generation == updateToken.generation else { return }
+            lastShown = .now
+            shownOrder = order
+            guard isNewOrder, !tracks.isEmpty else {
+                tracks = value
+                return
+            }
+            tracks = []
+            await Task.yield()
+            guard generation == updateToken.generation else { return }
             tracks = value
             selection = kept
         }
@@ -444,24 +506,36 @@ struct SongsView: View {
 /// Title cell of the Songs table, with the "⋯" menu at its trailing edge (shown on hover or selection).
 private struct SongTitleCell: View {
     var track: Track
+    var isPlaying: Bool
     var isSelected: Bool
     var menuTracks: () -> [Track]
     @State private var isHovering = false
 
     var body: some View {
         HStack(spacing: 4) {
-            Text(track.title).lineLimit(1)
+            // No cover per row here: 77k rows of artwork decoding is what made scrolling stutter.
+            Text(track.title)
+                .fontWeight(isPlaying ? .semibold : .regular)
+                .foregroundStyle(isPlaying ? Color.brand : .primary)
+                .lineLimit(1)
             Spacer(minLength: 4)
             // Built only when shown: a menu in every row makes fast scrolling stutter (each new row would create one).
             if isHovering || isSelected {
-                TrackMenuButton(tracks: menuTracks)
+                TrackMenuButton(tracks: menuTracks, isCompact: true)
             }
         }
-        .frame(minHeight: 22)
+        .frame(height: 16)
         // Table cells size to their content; fill the column so the button sits at its trailing edge.
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
-        .onHover { isHovering = $0 }
+        .onHover { hovering in
+            // Hovering swaps the cell's contents (the menu button appears): doing that inside the table's
+            // tracking callback can re-enter its delegate, so it lands on the next run loop turn.
+            DispatchQueue.main.async {
+                guard isHovering != hovering else { return }
+                isHovering = hovering
+            }
+        }
     }
 }
 

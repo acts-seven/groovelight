@@ -7,6 +7,11 @@ import PlayerCore
 enum PlaybackPrefs {
     static let crossfade = "player.crossfade"
     static let crossfadeSkipsAlbum = "player.crossfadeSkipsAlbum"
+    static let beatmatch = "player.beatmatch"
+    static let bassSwap = "player.bassSwap"
+    static let autoMix = "player.autoMix"
+    static let mixLength = "player.mixLength"
+    static let tempoAnalysis = "player.tempoAnalysis"
     static let normalization = "player.normalization"
     static let rate = "player.rate"
     static let bitPerfect = "player.bitPerfect"
@@ -16,7 +21,7 @@ enum PlaybackPrefs {
     static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     static func register() {
-        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true,
+        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true, beatmatch: false, bassSwap: true, autoMix: false, mixLength: 30.0, tempoAnalysis: false,
                                                   normalization: VolumeNormalization.off.rawValue, rate: 1.0,
                                                   bitPerfect: false, exclusive: false, readAhead: false])
     }
@@ -26,6 +31,16 @@ enum PlaybackPrefs {
         let defaults = UserDefaults.standard
         player.crossfadeDuration = defaults.double(forKey: crossfade)
         player.crossfadeSkipsSameAlbum = defaults.bool(forKey: crossfadeSkipsAlbum)
+        if defaults.bool(forKey: autoMix) {
+            // One switch turns the player into a beatmatched auto-mix deck with long overlaps.
+            player.crossfadeDuration = max(4, defaults.double(forKey: mixLength))
+            player.beatmatchEnabled = true
+            player.bassSwapEnabled = true
+        } else {
+            player.crossfadeDuration = defaults.double(forKey: crossfade)
+            player.beatmatchEnabled = defaults.bool(forKey: beatmatch)
+            player.bassSwapEnabled = defaults.bool(forKey: bassSwap)
+        }
         player.normalization = VolumeNormalization(rawValue: defaults.string(forKey: normalization) ?? "") ?? .off
         player.rate = Float(defaults.double(forKey: rate))
         player.exclusiveAccess = defaults.bool(forKey: exclusive)

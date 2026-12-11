@@ -138,10 +138,19 @@ struct NowPlayingView: View {
                                 .foregroundStyle(.white.opacity(0.7))
                             // Summarized quality: badge + resolution, click for full technical details.
                             if let track, track.id == player.current?.id {
-                                AudioQualityButton(track: track)
-                                    .font(.system(size: 12 * scale, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(.white.opacity(0.6))
-                                    .padding(.top, 4)
+                                HStack(spacing: 10) {
+                                    AudioQualityButton(track: track)
+                                        .font(.system(size: 12 * scale, weight: .medium).monospacedDigit())
+                                    if let bpm = player.current?.bpm {
+                                        Text("\(Int(bpm.rounded())) BPM"
+                                             + (player.current?.musicalKey.map { " · \($0.display) \($0.camelot)" } ?? ""))
+                                            .font(.system(size: 11 * scale, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(.white.opacity(0.5))
+                                            .help("Tempo, for beat-matched mixing")
+                                    }
+                                }
+                                .foregroundStyle(.white.opacity(0.6))
+                                .padding(.top, 4)
                             }
                         }
                         .lineLimit(1)

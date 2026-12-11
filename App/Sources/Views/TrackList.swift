@@ -209,14 +209,16 @@ struct CoverPlayOverlay: View {
 struct TrackMenuButton: View {
     var tracks: () -> [Track]
     var contextAlbumKey: String? = nil
+    /// A 16 pt hit target for dense rows (the songs table), instead of the 22 pt one.
+    var isCompact = false
 
     var body: some View {
         Menu {
             TrackContextMenu(tracks: tracks(), contextAlbumKey: contextAlbumKey)
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 22, height: 22)
+                .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
+                .frame(width: isCompact ? 16 : 22, height: isCompact ? 16 : 22)
                 .contentShape(.rect)
         }
         .menuStyle(.button)
@@ -266,6 +268,8 @@ struct TrackContextMenu: View {
         Button("Get Info…") { model.getInfo(tracks) }
         if tracks.count == 1, let track = tracks.first {
             Button("Credits…") { model.creditsTrack = track }
+            Button("Detect BPM & Key") { model.detectBPM(for: track) }
+            Button("Edit Beat Grid…") { model.gridEditorTrack = track }
         }
         Button("Fix Metadata…") { model.metadata.review(tracks) }
         Button("Show in Finder") { model.showInFinder(tracks) }

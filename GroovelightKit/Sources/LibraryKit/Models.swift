@@ -53,6 +53,14 @@ public struct Track: Codable, Hashable, Sendable, Identifiable, FetchableRecord,
     public var discTotal: Int?
     public var isCompilation: Bool
     public var bpm: Int?
+    /// Beat grid measured from the audio (seconds of the first beat), for phase-aligned beatmatched fades.
+    /// A BPM tag has no phase, so these stay nil until the song is measured with Detect BPM.
+    public var beatPhase: Double? = nil
+    public var beatsPerBar: Int? = nil
+    public var barsPerPhrase: Int? = nil
+    /// Detected key (tonic 0...11 with C = 0, and minor or major), nil when unknown.
+    public var keyTonic: Int? = nil
+    public var keyMinor: Bool? = nil
     public var comment: String?
     public var lyrics: String?
     public var musicBrainzRecordingId: String?

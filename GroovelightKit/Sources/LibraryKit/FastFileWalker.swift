@@ -18,7 +18,9 @@ public enum FastFileWalker {
     private static let regularType: UInt32 = 1 // VREG
 
     /// Every non-hidden entry under `root`, descending into directories but not into packages or symlinks.
-    public static func walk(_ root: URL) -> [Entry] {
+    /// `progress` is called every 500 files with the running count, for a scan that shows movement on slow drives.
+    public static func walk(_ root: URL, extensions: Set<String>? = nil,
+                            progress: (@Sendable (Int) -> Void)? = nil) -> [Entry] {
         var entries: [Entry] = []
         let bufferSize = 256 * 1024
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
@@ -75,8 +77,10 @@ public enum FastFileWalker {
                         let url = directory.appendingPathComponent(name, isDirectory: true)
                         if !isPackage(url) { stack.append(url) }
                     } else if type == Self.regularType {
-                        entries.append(Entry(url: directory.appendingPathComponent(name),
-                                             size: size, modifiedAt: modified, isDirectory: false))
+                        let url = directory.appendingPathComponent(name)
+                        if let extensions, !extensions.contains(url.pathExtension.lowercased()) { continue }
+                        entries.append(Entry(url: url, size: size, modifiedAt: modified, isDirectory: false))
+                        if let progress, entries.count % 500 == 0 { progress(entries.count) }
                     }
                 }
             }
@@ -85,7 +89,10 @@ public enum FastFileWalker {
     }
 
     private static func isPackage(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isPackageKey]))?.isPackage ?? false
+        // Packages almost always carry an extension (.app, .musiclibrary, .plugin): skip the stat for plain folders,
+        // which on a slow drive is one extra round trip per directory.
+        guard !url.pathExtension.isEmpty else { return false }
+        return (try? url.resourceValues(forKeys: [.isPackageKey]))?.isPackage ?? false
     }
 }
 

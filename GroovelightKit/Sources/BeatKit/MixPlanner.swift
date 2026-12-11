@@ -79,4 +79,58 @@ public enum MixPlanner {
                        phraseBeats: outgoing.beatsPerBar * outgoing.barsPerPhrase,
                        bassSwapProgress: 0.5)
     }
+
+    /// Slack (in seconds) for "not after" comparisons, so rounding noise never rejects a phrase that does fit.
+    private static let tolerance = 1e-6
+
+    /// How many bars one mix phrase should span: `preferred` (8, 16 or 32) snapped up to a whole number of the
+    /// song's own phrases, so the mix starts on one of its real phrase boundaries (16 bars on an 8-bar song,
+    /// 18 on a 6-bar one). A song whose own phrase is already longer than `preferred` keeps its own phrase.
+    public static func phraseBars(for grid: BeatGrid, preferred: Int) -> Int {
+        let phrase = max(1, grid.barsPerPhrase)
+        let wanted = max(1, preferred)
+        guard wanted > phrase else { return phrase }
+        return Int((Double(wanted) / Double(phrase)).rounded(.up)) * phrase
+    }
+
+    /// Plans a mix that spans exactly `phraseBars` bars of the outgoing song: the crossfade is the whole last
+    /// phrase that starts at or after `time` and still ends by `duration`, and the incoming song starts on its
+    /// own first downbeat so the two first bars land together. `nil` when no complete phrase fits.
+    public static func planPhrase(outgoing: BeatGrid, incoming: BeatGrid, at time: TimeInterval,
+                                  duration: TimeInterval, phraseBars: Int) -> MixPlan? {
+        let bars = max(1, phraseBars)
+        let bar = outgoing.secondsPerBar
+        guard bar.isFinite, bar > 0, time.isFinite, duration.isFinite else { return nil }
+        let length = Double(bars) * bar
+        // The last boundary a complete phrase may end on, then back up one whole phrase onto the phrase grid.
+        var start = outgoing.barIndex(at: duration) - bars
+        start -= ((start % bars) + bars) % bars
+        guard start >= max(0, outgoing.barIndex(atOrAfter: time)) else { return nil }
+        let crossfadeStart = outgoing.barTime(start)
+        guard crossfadeStart >= 0, crossfadeStart + length <= duration + tolerance else { return nil }
+        return MixPlan(tempoRatio: tempoRatio(outgoing: outgoing.bpm, incoming: incoming.bpm),
+                       crossfadeStart: crossfadeStart,
+                       incomingStart: incoming.phraseBoundary(atOrAfter: 0),
+                       crossfadeDuration: length,
+                       phraseBeats: bars * outgoing.beatsPerBar,
+                       bassSwapProgress: 0.5)
+    }
+
+    /// The next boundary of `outgoing` at or after `time` a mix could start on: a phrase boundary when it is
+    /// within `maxWait` seconds, otherwise the next bar boundary; `nil` when even a bar is further than `maxWait`.
+    /// `bars` is how many whole bars lie between `time` and `start` (0 when it is less than a bar away).
+    public static func nextPhraseStart(outgoing: BeatGrid, at time: TimeInterval,
+                                       maxWait: TimeInterval) -> (start: TimeInterval, bars: Int)? {
+        guard outgoing.secondsPerBar.isFinite, outgoing.secondsPerBar > 0,
+              time.isFinite, maxWait.isFinite else { return nil }
+        let phraseBar = outgoing.phraseBarIndex(atOrAfter: time)
+        let phraseStart = outgoing.barTime(phraseBar)
+        if phraseStart - time <= maxWait + tolerance {
+            return (phraseStart, outgoing.bars(from: time, to: phraseBar))
+        }
+        let bar = outgoing.barIndex(atOrAfter: time)
+        let barStart = outgoing.barTime(bar)
+        guard barStart - time <= maxWait + tolerance else { return nil }
+        return (barStart, outgoing.bars(from: time, to: bar))
+    }
 }

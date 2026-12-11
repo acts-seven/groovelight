@@ -104,17 +104,21 @@ final class AppleMusicBridge {
         defer { isWorking = false }
 
         do {
+            // One Apple event for every location (per-track calls would be 76,000 events), and a list joined once
+            // at the end instead of quadratic string concatenation.
             let listing = try await run("""
             tell application "Music"
-                set out to ""
+                set locs to location of every track of library playlist 1
+                set out to {}
                 set i to 0
-                repeat with t in tracks of library playlist 1
+                repeat with l in locs
                     set i to i + 1
                     try
-                        set out to out & i & tab & (POSIX path of (location of t)) & linefeed
+                        set end of out to (i as text) & tab & (POSIX path of l)
                     end try
                 end repeat
-                return out
+                set AppleScript's text item delimiters to linefeed
+                return out as text
             end tell
             """)
             var indexByPath: [String: Int] = [:]

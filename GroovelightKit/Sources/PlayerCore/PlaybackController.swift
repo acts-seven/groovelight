@@ -124,6 +124,13 @@ public final class PlaybackController {
 
     /// Auto Mix: Next mixes into the following song instead of cutting to it, even across an album boundary.
     public var isAutomixing = false
+    /// Bars in one mix phrase (8, 16 or 32): a beat-matched mix overlaps exactly this many bars, so the
+    /// incoming song's first beat lands on the first bar of the outgoing song's last phrase.
+    public var mixPhraseBars: Int = 16
+    /// Where in the current song a requested mix will start (the next phrase boundary), while it waits.
+    public private(set) var pendingMixStart: TimeInterval?
+    /// How long a manual mix waits for the phrase boundary before settling for the next bar.
+    private static let maxMixWait: TimeInterval = 8
 
     /// Playback speed (0.5 to 2), keeping the pitch.
     public var rate: Float = 1 {
@@ -305,8 +312,10 @@ public final class PlaybackController {
         // Auto Mix: blend into the next song rather than cutting to it (when there is one and it can start).
         if isAutomixing, queue.nextForAutoAdvance != nil {
             mixNextNow()
-            if fade != nil { return }
+            // A mix that is waiting for the phrase boundary counts as started: the ticker finishes the job.
+            if fade != nil || pendingMixStart != nil { return }
         }
+        pendingMixStart = nil
         finishCurrentForReporting()
         if queue.skipForward() != nil {
             startCurrent()
@@ -360,6 +369,12 @@ public final class PlaybackController {
         if wasEmpty { startCurrent() } else { refreshEnqueuedNext() }
     }
 
+    /// Removes everything waiting in Up Next; the song playing stays.
+    public func clearUpNext() {
+        queue.removeUpcoming()
+        refreshEnqueuedNext(force: true)
+    }
+
     public func removeFromQueue(at index: Int) {
         queue.remove(at: index)
         refreshEnqueuedNext()
@@ -395,6 +410,7 @@ public final class PlaybackController {
             enqueuedDecoder = nil
             state = .playing
             lastError = nil
+            pendingMixStart = nil
             crossfader = activeIndex == 0 ? 0 : 1
             applyVolumes()
             beginItem(item)
@@ -547,6 +563,11 @@ public final class PlaybackController {
             currentTime = time
         }
         if let total = player.totalTime, total > 0 { duration = total }
+        // A mix asked for mid-phrase starts on the boundary it was waiting for.
+        if let pending = pendingMixStart, currentTime >= pending - 0.13 {
+            pendingMixStart = nil
+            requestMix(waitForBoundary: false)
+        }
         startCrossfadeIfDue()
         applyVolumes()
     }
@@ -646,10 +667,29 @@ public final class PlaybackController {
 
     /// Starts a beat-matched mix into the next song now, over the crossfade/mix length, rather than
     /// waiting for the end of the current song. Used by Auto Mix and the Mix to Next Now command.
+    /// With a measured grid the mix waits for the next phrase boundary (or the next bar when the phrase is
+    /// too far away) instead of cutting in mid-phrase; <<BT>>pendingMixStart<<BT>> holds that time until the ticker reaches it.
     public func mixNextNow() {
+        requestMix(waitForBoundary: true)
+    }
+
+    private func requestMix(waitForBoundary: Bool) {
         guard fade == nil, !stopsAfterCurrentItem, state == .playing,
               let next = queue.nextForAutoAdvance, canMix(to: next),
               duration - currentTime > 1 else { return }
+        var outgoingGrid: BeatGrid?
+        var incomingGrid: BeatGrid?
+        if beatmatchEnabled, let current = queue.current {
+            outgoingGrid = Self.grid(for: current)
+            incomingGrid = Self.grid(for: next)
+        }
+        if waitForBoundary, let outgoingGrid, incomingGrid != nil,
+           let boundary = MixPlanner.nextPhraseStart(outgoing: outgoingGrid, at: currentTime, maxWait: Self.maxMixWait),
+           boundary.start > currentTime + 0.13 {
+            pendingMixStart = boundary.start
+            return
+        }
+        pendingMixStart = nil
         // The explicit mix command always has a length, even when crossfade is off in Settings.
         let configured = crossfadeDuration > 0 ? crossfadeDuration : 30
         let length = min(configured, duration - currentTime - 0.05)
@@ -660,8 +700,7 @@ public final class PlaybackController {
 
         var incomingStart: TimeInterval = 0
         var ratio: Double? = bpmRatio(for: next)
-        if beatmatchEnabled, let current = queue.current,
-           let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
+        if let outgoingGrid, let incomingGrid {
             let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid,
                                        at: currentTime, crossfade: length)
             incomingStart = plan.incomingStart
@@ -684,9 +723,14 @@ public final class PlaybackController {
         var plan: MixPlan?
         if beatmatchEnabled, let current = queue.current,
            let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
-            let candidate = MixPlanner.planFinalPhrase(outgoing: outgoingGrid, incoming: incomingGrid,
-                                                       at: currentTime, duration: duration,
-                                                       crossfade: crossfadeDuration)
+            // The overlap spans the last whole phrase of the song (16 or 32 bars by default), so the incoming
+            // song's first beat lands on the first bar of that phrase. Too late for a full phrase: fall back
+            // to the last phrase boundary before the end.
+            let bars = MixPlanner.phraseBars(for: outgoingGrid, preferred: mixPhraseBars)
+            let candidate = MixPlanner.planPhrase(outgoing: outgoingGrid, incoming: incomingGrid,
+                                                  at: currentTime, duration: duration, phraseBars: bars)
+                ?? MixPlanner.planFinalPhrase(outgoing: outgoingGrid, incoming: incomingGrid,
+                                              at: currentTime, duration: duration, crossfade: crossfadeDuration)
             // The tick runs every 250 ms, so accept a boundary we just crossed.
             guard currentTime >= candidate.crossfadeStart - 0.13 else { return }
             plan = candidate

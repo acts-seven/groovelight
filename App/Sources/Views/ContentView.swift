@@ -72,8 +72,7 @@ struct ContentView: View {
     }
 
     private var sidebar: some View {
-        @Bindable var model = model
-        return SidebarView(isShowingDashboard: $model.isShowingDashboard)
+        SidebarView()
             .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 300)
     }
 
@@ -81,7 +80,7 @@ struct ContentView: View {
         @Bindable var model = model
         return NavigationStack(path: $model.path) {
             // The Dashboard has its own transport, queue and volume, so it does not get the floating player bar.
-            if model.isShowingDashboard {
+            if model.selection == .dashboard {
                 DashboardView()
             } else {
                 DetailView()
@@ -99,8 +98,6 @@ struct ContentView: View {
             .onSubmit(of: .search) { RecentSearches.add(model.searchText) }
             .onChange(of: model.selection) { _, selection in
                 if selection == .search { isSearchFocused = true }
-                // Choosing a library page (from the sidebar, a menu or a link) leaves the Dashboard.
-                if selection != nil { model.isShowingDashboard = false }
             }
             .onChange(of: model.searchFocusRequest) { isSearchFocused = true }
             .toolbar(model.isShowingNowPlaying ? .hidden : .automatic, for: .windowToolbar)
@@ -167,6 +164,7 @@ struct DetailView: View {
             switch model.selection ?? .albums {
             case .search: SearchView()
             case .home: HomeView()
+            case .dashboard: DashboardView()
             case .recentlyAdded: AlbumsGridView(mode: .recentlyAdded)
             case .albums: AlbumsGridView(mode: .all)
             case .artists: ArtistsView(kind: .artists)

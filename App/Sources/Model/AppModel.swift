@@ -12,6 +12,8 @@ enum SidebarItem: Hashable {
     case search
     /// Picks of the day and the listening dashboard.
     case home
+    /// Everything about playing music on one screen: decks, crossfader, Auto Mix, queue, output, library.
+    case dashboard
     case recentlyAdded
     case artists
     /// Classical music by composer (albums listed there are not in Artists).
@@ -115,8 +117,6 @@ final class AppModel {
     /// Bumped to move the keyboard focus to the toolbar search field.
     private(set) var searchFocusRequest = 0
     var isShowingNowPlaying = false
-    /// Whether the window shows the Dashboard instead of a library page (see SidebarView).
-    var isShowingDashboard = false
     /// The "Mix this next" sheet: songs that fit the current song's tempo and key.
     var isShowingMixSuggestions = false
     /// Song whose beat grid is being corrected by hand.
@@ -485,6 +485,15 @@ final class AppModel {
         guard player.queue.current != nil else { return }
         player.clearUpNext()
         setAutoMix(true)
+    }
+
+    /// Puts a song back in the analysis backlog and measures it next.
+    func remeasure(_ track: Track) {
+        guard let id = track.id else { return }
+        Task { [database, tempo] in
+            try? database.clearTempo(trackId: id)
+            tempo?.prioritize([id])
+        }
     }
 
     /// Turns Auto Mix on or off and remembers it; coming on fills the queue with songs the auto-DJ picks.

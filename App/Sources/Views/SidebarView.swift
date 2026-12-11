@@ -3,9 +3,6 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
-    /// Whether the window shows the Dashboard. It is not a `SidebarItem` (that enum lives in AppModel, which this
-    /// screen does not change): the window owns the flag and the row below draws its own selected look.
-    @Binding var isShowingDashboard: Bool
     /// Playlists with their songs' covers, for the cover icons.
     @State private var playlists: [PlaylistSummary] = []
     @State private var renaming: Int64?
@@ -19,7 +16,8 @@ struct SidebarView: View {
             // A link to the toolbar search field (it stays reachable there when the sidebar is collapsed).
             Label("Search", systemImage: "magnifyingglass").tag(SidebarItem.search)
             Label("Home", systemImage: "house").tag(SidebarItem.home)
-            dashboardRow
+            Label("Dashboard", systemImage: "slider.horizontal.3").tag(SidebarItem.dashboard)
+                .help("Everything on one screen: the decks, the crossfader, Auto Mix, the queue, the output and the library")
             Section("Library") {
                 Label("Recently Added", systemImage: "clock").tag(SidebarItem.recentlyAdded)
                 Label("Artists", systemImage: "music.microphone").tag(SidebarItem.artists)
@@ -141,33 +139,8 @@ struct SidebarView: View {
         .observing(model.database, id: "composers", { try LibraryDatabase.hasComposers($0) }) { hasComposers = $0 }
     }
 
-    /// While the Dashboard is shown no library row is selected; choosing a row leaves the Dashboard.
     private var selection: Binding<SidebarItem?> {
-        Binding(get: { isShowingDashboard ? nil : model.selection },
-                set: { item in
-                    if item != nil { isShowingDashboard = false }
-                    model.selection = item
-                })
-    }
-
-    /// The Dashboard: everything about playing music on one screen.
-    private var dashboardRow: some View {
-        Button {
-            model.selection = nil
-            isShowingDashboard = true
-        } label: {
-            Label("Dashboard", systemImage: "slider.horizontal.3")
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isShowingDashboard ? Color.brand : Color.clear))
-                .foregroundStyle(isShowingDashboard ? Color.white : Color.primary)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
-        .help("Everything on one screen: the decks, the crossfader, Auto Mix, the queue, the output and the library")
+        Binding(get: { model.selection }, set: { model.selection = $0 })
     }
 
     private var newPlaylistButton: some View {

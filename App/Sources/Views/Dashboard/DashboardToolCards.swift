@@ -12,6 +12,11 @@ struct DashboardBeatToolsCard: View {
                     Task { if let track = await model.currentTrack() { model.gridEditorTrack = track } }
                 }
                 .disabled(model.player.current == nil)
+                Button("Re-measure This Song") {
+                    Task { if let track = await model.currentTrack() { model.remeasure(track) } }
+                }
+                .disabled(model.player.current == nil)
+                .help("Clears this song's measured tempo, beat grid and key, and measures it again in the background.")
                 Text("Fix the tempo or the first beat of the song that's playing, or measure it again.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

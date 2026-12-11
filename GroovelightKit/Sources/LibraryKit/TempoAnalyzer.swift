@@ -149,6 +149,16 @@ public extension LibraryDatabase {
         }
     }
 
+    /// Puts one song back in the analysis backlog so it is measured again (its BPM tag is left alone).
+    func clearTempo(trackId: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: """
+                UPDATE track SET tempoCheckedAt = NULL, tempoFailedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
+                barsPerPhrase = NULL, keyTonic = NULL, keyMinor = NULL WHERE id = ?
+                """, arguments: [trackId])
+        }
+    }
+
     /// Records that a song's file could not be read, so the analysis pass moves on instead of retrying it
     /// on every pass. A later success clears it, and it is retried after a week (a repaired file is not lost).
     func markTempoFailed(trackId: Int64) throws {

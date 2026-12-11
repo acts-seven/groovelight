@@ -285,6 +285,23 @@ struct TempoDatabaseTests {
         #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).failed == 0)
     }
 
+    @Test func clearingOneSongPutsItBackInTheBacklog() throws {
+        let database = try LibraryDatabaseTests.seeded()
+        let ids = try database.trackLocations().map(\.id)
+        try database.setAnalysis(AudioAnalysis(grid: BeatGrid(bpm: 128, firstBeat: 0.25), key: nil), trackId: ids[0])
+        try database.setAnalysis(AudioAnalysis(grid: BeatGrid(bpm: 126, firstBeat: 0.1), key: nil), trackId: ids[1])
+        #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).measured == 2)
+
+        try database.clearTempo(trackId: ids[0])
+        let backlog = try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, limit: 10) }
+        #expect(backlog.contains(ids[0]))
+        #expect(!backlog.contains(ids[1]))
+        let row = try database.writer.read({ try Track.fetchOne($0, key: ids[0]) })
+        #expect(row?.beatPhase == nil)
+        #expect(row?.bpm == 128) // the BPM tag is left alone
+        #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).measured == 1)
+    }
+
     @Test func aSuccessfulAnalysisClearsTheFailedMark() throws {
         let database = try LibraryDatabaseTests.seeded()
         let id = try database.trackLocations().map(\.id)[1]

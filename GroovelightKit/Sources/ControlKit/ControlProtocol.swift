@@ -3,8 +3,8 @@ import Foundation
 /// The command line tool (and AI connectors built on it) controls the running app: requests and replies travel as JSON
 /// in Mach messages, on a port named after the app's App Group, the only names a sandboxed app may publish.
 public enum ControlPort {
-    public static let appGroup = "MHW58UT524.dev.irwingbraga.groovelight"
-    public static let appBundleIdentifier = "dev.irwingbraga.groovelight"
+    public static let appGroup = "MHW58UT524.dev.actsseven.numusic"
+    public static let appBundleIdentifier = "dev.actsseven.numusic"
 
     /// Debug builds use a port of their own, so they run beside the installed app. `GROOVELIGHT_PORT` overrides it.
     public static var name: String {

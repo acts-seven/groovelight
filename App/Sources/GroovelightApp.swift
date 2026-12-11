@@ -252,6 +252,9 @@ struct PlayerCommands: Commands {
                 }
                 .shortcut(page.action, shortcuts)
             }
+            Button(model.isShowingDashboard ? "Hide Dashboard" : "Show Dashboard") {
+                model.isShowingDashboard.toggle()
+            }
             Button("Back") { model.goBack() }
                 .shortcut(.back, shortcuts)
                 .disabled(model.path.isEmpty || model.isShowingNowPlaying)

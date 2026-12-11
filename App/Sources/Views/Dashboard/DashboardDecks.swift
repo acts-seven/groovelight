@@ -92,34 +92,29 @@ private struct MixStatusPill: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 0.25, paused: model.player.state != .playing)) { timeline in
-            let player = model.player
-            let now = player.estimatedTime(at: timeline.date)
-            let text: String
-            let isActive: Bool
-            if player.isMixing, let mix = player.mixDisplay {
-                isActive = true
-                if player.isManualMix {
-                    text = "You're driving the mix"
-                } else {
-                    let elapsed = timeline.date.timeIntervalSince(mix.startedAt)
-                    let left = (1 - mix.progress(elapsed: elapsed)) * mix.length / max(mix.rate, 0.01)
-                    text = "Mixing · \(formatMixCountdown(left)) left"
-                }
-            } else if let plan = MixForecast.planned(for: player, at: now) {
-                isActive = true
-                text = "Mix starts in \(formatMixCountdown((plan.start - now) / max(player.currentDeckRate, 0.01)))"
-            } else {
-                isActive = false
-                text = "No mix planned"
-            }
-            Text(text)
+            let status = Self.status(of: model.player, at: timeline.date)
+            Text(status.text)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(isActive ? Color.brand : Color.secondary)
+                .foregroundStyle(status.isActive ? Color.brand : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Capsule().fill(isActive ? Color.brand.opacity(0.14) : Color.primary.opacity(0.06)))
-                .help(isActive ? text : Self.whyNoMix(player))
+                .background(Capsule().fill(status.isActive ? Color.brand.opacity(0.14) : Color.primary.opacity(0.06)))
+                .help(status.isActive ? status.text : Self.whyNoMix(model.player))
         }
+    }
+
+    private static func status(of player: PlaybackController, at date: Date) -> (text: String, isActive: Bool) {
+        let now = player.estimatedTime(at: date)
+        if player.isMixing, let mix = player.mixDisplay {
+            guard !player.isManualMix else { return ("You're driving the mix", true) }
+            let elapsed = date.timeIntervalSince(mix.startedAt)
+            let left = (1 - mix.progress(elapsed: elapsed)) * mix.length / max(mix.rate, 0.01)
+            return ("Mixing · \(formatMixCountdown(left)) left", true)
+        }
+        if let plan = MixForecast.planned(for: player, at: now) {
+            return ("Mix starts in \(formatMixCountdown((plan.start - now) / max(player.currentDeckRate, 0.01)))", true)
+        }
+        return ("No mix planned", false)
     }
 
     private static func whyNoMix(_ player: PlaybackController) -> String {

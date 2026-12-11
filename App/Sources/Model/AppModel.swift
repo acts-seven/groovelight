@@ -192,6 +192,9 @@ final class AppModel {
         player.onItemStarted = { [weak self] item in
             guard let self else { return }
             self.nowPlaying.update(item: item, artworkURL: item.artworkURL, player: self.player)
+            self.autoMixPlayed.append(item.id)
+            if self.autoMixPlayed.count > 60 { self.autoMixPlayed.removeFirst() }
+            self.topUpAutoMixQueue()
             self.prefetchLyrics(trackId: item.id)
             self.lastfm.started(item)
             // Unmeasured songs about to play are measured first, so their level is right next time.
@@ -213,7 +216,17 @@ final class AppModel {
 #if DEBUG
         // Scripted setup: open with -GLAddFolder /path/to/music to add and scan a large library without the panel.
         if let index = CommandLine.arguments.firstIndex(of: "-GLAddFolder"), index + 1 < CommandLine.arguments.count {
-            addLibraryFolder(URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+            let url = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let known = try? database.writer.read { db in
+                try LibraryRoot.fetchOne(db, sql: "SELECT * FROM libraryRoot WHERE path = ?",
+                                         arguments: [url.standardizedFileURL.path])
+            }
+            if known != nil {
+                // Already a library folder (a relaunch): check it again instead of failing on the duplicate.
+                Task { await self.sync.checkEverything(loud: true) }
+            } else {
+                addLibraryFolder(url)
+            }
         }
         // -GLImportFavoritesXML /path/Library.xml: apply an Apple Music export's favourites to the library.
         if let index = CommandLine.arguments.firstIndex(of: "-GLImportFavoritesXML"), index + 1 < CommandLine.arguments.count {
@@ -442,6 +455,131 @@ final class AppModel {
     /// Adds songs to the end of Up Next.
     func addToUpNext(_ tracks: [Track]) {
         player.playLater(tracks.map(playableItem))
+    }
+
+    // MARK: - Auto Mix queue
+
+    /// How many songs the auto-DJ keeps lined up ahead of the one playing.
+    private static let autoMixKeepAhead = 5
+    /// Why each auto-picked song is in the queue, by track id ("126 BPM · 9A · House").
+    private(set) var autoMixReasons: [Int64: String] = [:]
+    /// The genres of the last few songs, so the set drifts instead of flipping genre.
+    @ObservationIgnored private var autoMixGenres: [String] = []
+    /// Songs the auto-DJ has played, so it does not loop them.
+    @ObservationIgnored private var autoMixPlayed: [Int64] = []
+    @ObservationIgnored private var autoMixTask: Task<Void, Never>?
+
+    /// Starts an auto mix from these songs: plays them, clears what was waiting, and lets the auto-DJ
+    /// build the rest of the queue from the one playing.
+    func startAutoMixQueue(from tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        player.play(tracks.map(playableItem))
+        player.clearUpNext()
+        setAutoMix(true)
+    }
+
+    /// The same from the song playing now: what is waiting is cleared and the auto-DJ fills the queue again.
+    func startAutoMixQueueFromCurrentSong() {
+        guard player.queue.current != nil else { return }
+        player.clearUpNext()
+        setAutoMix(true)
+    }
+
+    /// Turns Auto Mix on or off and remembers it; coming on fills the queue with songs the auto-DJ picks.
+    func setAutoMix(_ on: Bool) {
+        player.isAutomixing = on
+        UserDefaults.standard.set(on, forKey: PlaybackPrefs.autoMix)
+        if on { topUpAutoMixQueue() }
+    }
+
+    /// Keeps the queue topped up with songs the auto-DJ picks, while Auto Mix is on.
+    func topUpAutoMixQueue() {
+        guard player.isAutomixing, player.state != .stopped, autoMixTask == nil else { return }
+        autoMixTask = Task { [weak self] in
+            await self?.fillAutoMixQueue()
+            self?.autoMixTask = nil
+        }
+    }
+
+    private func fillAutoMixQueue() async {
+        for _ in 0..<8 {
+            let waiting = player.queue.items.count - ((player.queue.currentIndex ?? -1) + 1)
+            guard player.isAutomixing, player.state != .stopped, waiting < Self.autoMixKeepAhead else { return }
+            guard await pickNextForAutoMix() else { return }
+        }
+    }
+
+    /// Picks one song that is a small step from the one playing and queues it. False when nothing fits.
+    private func pickNextForAutoMix() async -> Bool {
+        guard let current = player.queue.current,
+              let row = try? await database.writer.read({ db in try Track.fetchOne(db, key: current.id) }) else { return false }
+        let now = Date.now
+        if let genre = row.genre, !genre.isEmpty, autoMixGenres.last != genre {
+            autoMixGenres.append(genre)
+            if autoMixGenres.count > 4 { autoMixGenres.removeFirst() }
+        }
+        let currentCandidate = AutoMixCandidate(id: current.id,
+                                                bpm: row.bpm.map(Double.init) ?? current.bpm ?? 0,
+                                                key: current.musicalKey, genre: row.genre, year: row.year,
+                                                loudness: row.loudness, artist: row.artist ?? "",
+                                                playCount: row.playCount, lastPlayedAt: row.lastPlayedAt)
+        guard currentCandidate.bpm > 0 else { return false }
+        let excluded = player.queue.items.map(\.id) + autoMixPlayed
+        guard let candidates = try? await database.autoMixCandidates(currentBPM: currentCandidate.bpm,
+                                                                    excluding: excluded, limit: 400),
+              !candidates.isEmpty else { return false }
+        let recentArtist = player.queue.history.last?.artist
+        guard let pick = AutoMixPicker.pick(from: candidates, current: currentCandidate, recentArtist: recentArtist,
+                                            genreChangesInLastSongs: genreChangesInLastSongs, now: now),
+              let track = try? await database.writer.read({ db in try Track.fetchOne(db, key: pick.id) }) else { return false }
+        player.playLater([playableItem(for: track)])
+        autoMixReasons[pick.id] = Self.reason(for: pick)
+        print("Auto Mix: queued \(track.title) — \(Self.reason(for: pick))")
+        if let genre = pick.genre, !genre.isEmpty, autoMixGenres.last != genre {
+            autoMixGenres.append(genre)
+            if autoMixGenres.count > 4 { autoMixGenres.removeFirst() }
+        }
+        return true
+    }
+
+    /// How many times the genre changed over the last few songs.
+    private var genreChangesInLastSongs: Int {
+        zip(autoMixGenres, autoMixGenres.dropFirst()).filter { $0 != $1 }.count
+    }
+
+    /// One line saying why a song was picked: "126 BPM · 9A · House".
+    private static func reason(for pick: AutoMixCandidate) -> String {
+        var parts = ["\(Int(pick.bpm.rounded())) BPM"]
+        if let key = pick.key { parts.append(key.camelot) }
+        if let genre = pick.genre, !genre.isEmpty { parts.append(genre) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Queues the songs right after the one playing and starts a beat-matched mix into them.
+    func mixNext(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        player.playNext(tracks.map(playableItem))
+        if player.state == .playing { player.mixNextNow() }
+    }
+
+    /// Plays songs with Auto Mix on, so the player mixes through them instead of cutting between them.
+    func mix(_ tracks: [Track], shuffle: Bool = false) {
+        guard !tracks.isEmpty else { return }
+        player.isAutomixing = true
+        UserDefaults.standard.set(true, forKey: PlaybackPrefs.autoMix)
+        play(tracks, shuffle: shuffle)
+    }
+
+    /// Makes the queued song at <<BT>>index<<BT>> the next one and starts a mix into it.
+    func mixIntoQueueIndex(_ index: Int) {
+        moveQueueIndexToTop(index)
+        if player.state == .playing { player.mixNextNow() }
+    }
+
+    /// Moves a queued song to the front of Up Next, right after the one playing.
+    func moveQueueIndexToTop(_ index: Int) {
+        guard let current = player.queue.currentIndex, index > current, index < player.queue.items.count else { return }
+        player.moveInQueue(fromOffsets: IndexSet([index]), toOffset: current + 1)
     }
 
     /// A group of songs that menus can play or queue.

@@ -199,6 +199,14 @@ public struct PlayQueue: Sendable {
         if currentIndex == nil, !items.isEmpty { currentIndex = 0 }
     }
 
+    /// Removes everything waiting after the song playing (Up Next); the playing song and what came before stay.
+    public mutating func removeUpcoming() {
+        guard let index = currentIndex, index + 1 < items.count else { return }
+        let removed = items[(index + 1)...]
+        items.removeSubrange((index + 1)...)
+        originalOrder.removeAll { removed.contains($0) }
+    }
+
     public mutating func remove(at itemIndex: Int) {
         guard items.indices.contains(itemIndex), itemIndex != currentIndex else { return }
         let removed = items.remove(at: itemIndex)

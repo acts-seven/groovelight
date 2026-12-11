@@ -186,6 +186,12 @@ struct AlbumCard: View {
         .contextMenu {
             Button("Play") { model.playAlbum(album) }
             Button("Shuffle") { model.playAlbum(album, shuffle: true) }
+            Button("Mix Album") {
+                Task {
+                    let tracks = (try? await model.database.writer.read { db in try LibraryDatabase.tracks(db, albumKey: album.albumKey) }) ?? []
+                    model.mix(tracks)
+                }
+            }
             QueueMenuItems(source: .album(album.albumKey))
             Divider()
             Button("Get Info…") { model.getInfo(albumKey: album.albumKey) }

@@ -59,6 +59,15 @@ struct PlaybackTests {
         }
     }
 
+    /// The same songs with a measured beat grid, so mixes are planned on phrases.
+    static func gridded(_ items: [PlayableItem], bpm: Double, barsPerPhrase: Int) -> [PlayableItem] {
+        items.map { item in
+            PlayableItem(id: item.id, url: item.url, title: item.title, artist: item.artist, album: item.album,
+                         duration: item.duration, albumKey: item.albumKey, trackGain: item.trackGain,
+                         bpm: bpm, beatPhase: 0, beatsPerBar: 4, barsPerPhrase: barsPerPhrase)
+        }
+    }
+
     /// Plays `items` and returns when each started (seconds from the start) and when playback stopped.
     static func timeline(_ player: PlaybackController, _ items: [PlayableItem], limit: Double = 15) async throws -> (starts: [Int64: Double], end: Double?) {
         let clock = ContinuousClock()
@@ -118,6 +127,73 @@ struct PlaybackTests {
         #expect(abs(values.reduce(0) { $0 + $1.seconds } - 1.28) < 1e-5)
         tap.reset()
         #expect(tap.snapshot().isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func nextWaitsForThePhraseBoundaryInsteadOfCuttingIn() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-phrase-next-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // 120 BPM with one-bar phrases: a boundary every 2 s.
+        let items = Self.gridded(try Self.tones(8, albums: ["X", "Y"], in: directory), bpm: 120, barsPerPhrase: 1)
+        let player = PlaybackController()
+        player.volume = 0
+        player.beatmatchEnabled = true
+        player.isAutomixing = true
+        player.crossfadeDuration = 2
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+
+        player.next()
+        // Not yet: the mix waits for the next phrase boundary instead of cutting in mid-phrase.
+        #expect(!player.isMixing)
+        #expect(player.queue.current?.id == 0)
+        let pending = try #require(player.pendingMixStart)
+        #expect(abs(pending - 2.0) < 0.05)
+
+        // The ticker starts it on the boundary.
+        for _ in 0..<80 where !player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.isMixing)
+        #expect(player.queue.current?.id == 1)
+        #expect(player.pendingMixStart == nil)
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(2))) func endOfSongMixSpansTheLastPhrase() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-phrase-end-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // 480 BPM with 8-bar phrases: a bar is 0.5 s, so a 16-bar phrase is 8 s.
+        let items = Self.gridded(try Self.tones(16, albums: ["X", "Y"], in: directory), bpm: 480, barsPerPhrase: 8)
+        let player = PlaybackController()
+        player.volume = 0
+        player.beatmatchEnabled = true
+        player.crossfadeDuration = 8
+        player.mixPhraseBars = 16
+        player.play(items)
+        try await Task.sleep(for: .seconds(3))
+        #expect(!player.isMixing) // the last phrase has not started yet
+
+        for _ in 0..<200 where !player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.isMixing)
+        // The overlap is the whole phrase, not the old fixed length.
+        #expect(abs((player.mixDisplay?.length ?? 0) - 8) < 0.2)
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func clearUpNextKeepsTheSongPlaying() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-clear-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(6, albums: ["X", "Y", "Z"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(player.queue.items.count == 3)
+
+        player.clearUpNext()
+        #expect(player.queue.items.count == 1)
+        #expect(player.queue.current?.id == 0)
+        #expect(player.queue.nextForAutoAdvance == nil)
+        #expect(player.state == .playing)
+        player.stop()
     }
 
     @Test(.timeLimit(.minutes(1))) func crossfaderStartsTheNextSongAndBlendsByHand() async throws {

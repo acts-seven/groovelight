@@ -13,6 +13,7 @@ import SwiftUI
 /// content-driven minimum width fed back into the split view while the Up Next inspector opened in a small window,
 /// and AppKit aborted after endless constraint update passes.
 struct FloatingPlayerBar: View {
+    @Environment(AppModel.self) private var model
     @State private var isHovering = false
 
     enum Density { case full, medium, compact }
@@ -32,6 +33,19 @@ struct FloatingPlayerBar: View {
             .frame(width: min(max(geometry.size.width - 32, 0), Self.maxWidth), height: 64)
             .clipped()
             .playerBarBackground()
+            .contextMenu {
+                Button("Mix to Next Now") { model.player.mixNextNow() }
+                Button(model.player.isAutomixing ? "Stop Auto Mix" : "Start Auto Mix") {
+                    model.setAutoMix(!model.player.isAutomixing)
+                }
+                Divider()
+                Button("Edit Beat Grid…") {
+                    Task { if let track = await model.currentTrack() { model.gridEditorTrack = track } }
+                }
+                Button("Show in Finder") {
+                    Task { if let track = await model.currentTrack() { model.showInFinder([track]) } }
+                }
+            }
             .onHover { isHovering = $0 }
             .frame(maxWidth: .infinity)
         }
@@ -94,8 +108,7 @@ struct TransportControls: View {
                 BarButton(systemImage: "infinity",
                           help: player.isAutomixing ? "Stop Automix" : "Start Automix",
                           isOn: player.isAutomixing) {
-                    model.player.isAutomixing.toggle()
-                    UserDefaults.standard.set(model.player.isAutomixing, forKey: PlaybackPrefs.autoMix)
+                    model.setAutoMix(!model.player.isAutomixing)
                 }
             }
         }

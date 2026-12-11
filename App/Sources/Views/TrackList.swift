@@ -244,6 +244,8 @@ struct TrackContextMenu: View {
     var body: some View {
         Button("Play") { model.play(tracks) }
         Button("Play Next") { model.playNext(tracks) }
+        Button("Mix Next") { model.mixNext(tracks) }
+        Button("Start Auto Mix Queue") { model.startAutoMixQueue(from: tracks) }
         Button("Add to Up Next") { model.addToUpNext(tracks) }
         Divider()
         if tracks.count == 1, let track = tracks.first {

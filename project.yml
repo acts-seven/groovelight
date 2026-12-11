@@ -69,21 +69,9 @@ targets:
         copy:
           destination: wrapper
           subpath: Contents/Helpers
-    entitlements:
-      path: App/Groovelight.entitlements
-      properties:
-        com.apple.security.files.user-selected.read-write: true
-        com.apple.security.files.bookmarks.app-scope: true
-        com.apple.security.network.client: true
-        # Wireless sync: the Android app connects to Groovelight on the local network.
-        com.apple.security.network.server: true
-        # Sparkle installs updates through its XPC services (sandboxed apps must be allowed to reach them).
-        com.apple.security.temporary-exception.mach-lookup.global-name:
-          - $(PRODUCT_BUNDLE_IDENTIFIER)-spks
-          - $(PRODUCT_BUNDLE_IDENTIFIER)-spki
-        # The command line tool reaches the app on a message port named after this group (ControlKit's ControlPort).
-        com.apple.security.application-groups:
-          - MHW58UT524.dev.actsseven.numusic
+    # No target-level entitlements here: this setting overrides the per-configuration one below, which
+    # signed Release with the unsandboxed Debug file (the app then ran against a second, empty library).
+    # Debug uses App/Groovelight.entitlements, Release uses App/nu-music-release.entitlements.
     info:
       path: App/Info.plist
       properties:

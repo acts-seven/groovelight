@@ -100,7 +100,9 @@ public actor LibraryScanner {
         var refreshArtwork = Set<String>()
         switch scope {
         case .full:
-            (allAudio, cueFiles) = Self.enumerateFiles(in: rootURL)
+            (allAudio, cueFiles) = Self.enumerateFiles(in: rootURL) { found in
+                progress?(ScanProgress(filesFound: found, filesProcessed: 0))
+            }
         case .folders(let folders, let artworkFolders):
             refreshArtwork = artworkFolders
             for folder in folders.sorted() {
@@ -375,15 +377,14 @@ public actor LibraryScanner {
     }
 
     /// Audio files and cue sheets under a folder.
-    private static func enumerateFiles(in root: URL) -> (audio: [FileInfo], cues: [FileInfo]) {
+    private static func enumerateFiles(in root: URL, onProgress: (@Sendable (Int) -> Void)? = nil) -> (audio: [FileInfo], cues: [FileInfo]) {
         let extensions = TagReader.supportedExtensions
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         var audio: [FileInfo] = []
         var cues: [FileInfo] = []
         // FastFileWalker reads a whole directory chunk per syscall, which matters on slow USB drives.
-        for entry in FastFileWalker.walk(root) {
+        for entry in FastFileWalker.walk(root, extensions: extensions.union(["cue"]), progress: onProgress) {
             let ext = entry.url.pathExtension.lowercased()
-            guard ext == "cue" || extensions.contains(ext) else { continue }
             let info = FileInfo(url: entry.url.standardizedFileURL, size: entry.size, modifiedAt: entry.modifiedAt)
             if ext == "cue" { cues.append(info) } else { audio.append(info) }
         }

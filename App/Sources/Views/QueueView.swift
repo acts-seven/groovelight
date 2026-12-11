@@ -26,6 +26,9 @@ struct QueueView: View {
                     .onTapGesture(count: 2) { model.player.jump(toQueueIndex: offset) }
                     .contextMenu {
                         Button("Play") { model.player.jump(toQueueIndex: offset) }
+                        Button("Mix into This Now") { model.mixIntoQueueIndex(offset) }
+                        Button("Move to Top") { model.moveQueueIndexToTop(offset) }
+                        Divider()
                         Button("Remove from Up Next") { model.player.removeFromQueue(at: offset) }
                     }
             }

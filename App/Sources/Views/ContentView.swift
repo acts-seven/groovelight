@@ -16,6 +16,8 @@ struct ContentView: View {
     @State private var sidebarAutoHidden = false
     @State private var windowWidth: CGFloat = 0
     @State private var playerBarSpan = PlayerBarSpan()
+    /// The Dashboard takes the place of the library pages (see SidebarView).
+    @State private var isShowingDashboard = false
 
     /// Sidebar, list and side panel at their usual widths plus a usable page (420 pt).
     private static let roomForFourColumns: CGFloat = 230 + 250 + 420 + 320
@@ -72,14 +74,19 @@ struct ContentView: View {
     }
 
     private var sidebar: some View {
-        SidebarView()
+        SidebarView(isShowingDashboard: $isShowingDashboard)
             .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 300)
     }
 
     private var pages: some View {
         @Bindable var model = model
         return NavigationStack(path: $model.path) {
-            DetailView()
+            // The Dashboard has its own transport, queue and volume, so it does not get the floating player bar.
+            if isShowingDashboard {
+                DashboardView()
+            } else {
+                DetailView()
+            }
         }
     }
 
@@ -93,6 +100,8 @@ struct ContentView: View {
             .onSubmit(of: .search) { RecentSearches.add(model.searchText) }
             .onChange(of: model.selection) { _, selection in
                 if selection == .search { isSearchFocused = true }
+                // Choosing a library page (from the sidebar, a menu or a link) leaves the Dashboard.
+                if selection != nil { isShowingDashboard = false }
             }
             .onChange(of: model.searchFocusRequest) { isSearchFocused = true }
             .toolbar(model.isShowingNowPlaying ? .hidden : .automatic, for: .windowToolbar)

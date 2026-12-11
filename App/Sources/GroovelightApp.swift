@@ -237,9 +237,10 @@ struct PlayerCommands: Commands {
                 .shortcut(.mixNow, shortcuts)
                 .disabled(model.player.current == nil || model.player.queue.upcoming.first == nil)
             Button(model.player.isAutomixing ? "Stop Automix" : "Start Automix") {
-                model.player.isAutomixing.toggle()
-                UserDefaults.standard.set(model.player.isAutomixing, forKey: PlaybackPrefs.autoMix)
+                model.setAutoMix(!model.player.isAutomixing)
             }
+            Button("Start Auto Mix Queue from Current Song") { model.startAutoMixQueueFromCurrentSong() }
+                .disabled(model.player.current == nil)
         }
         CommandGroup(after: .sidebar) {
             Divider()

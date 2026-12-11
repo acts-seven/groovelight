@@ -11,3 +11,7 @@ graphify-out/
 build-release/
 dist/
 *.dmg
+
+# Local build products
+GroovelightKit/.build*/
+build/

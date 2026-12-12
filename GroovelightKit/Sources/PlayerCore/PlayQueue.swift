@@ -28,6 +28,8 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
     public var beatPhase: TimeInterval?
     public var beatsPerBar: Int?
     public var barsPerPhrase: Int?
+    /// Where the first kick is (seconds): the cue a DJ starts the song from, after any intro without one.
+    public var firstKick: TimeInterval?
     /// Detected musical key, for harmonic "Mix this next" suggestions.
     public var musicalKey: MusicalKey?
 
@@ -35,7 +37,7 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
                 startTime: TimeInterval? = nil, endTime: TimeInterval? = nil, sampleRate: Double? = nil, albumKey: String? = nil,
                 trackGain: Double? = nil, albumGain: Double? = nil, bitDepth: Int? = nil, bpm: Double? = nil,
                 beatPhase: TimeInterval? = nil, beatsPerBar: Int? = nil, barsPerPhrase: Int? = nil,
-                musicalKey: MusicalKey? = nil) {
+                firstKick: TimeInterval? = nil, musicalKey: MusicalKey? = nil) {
         self.id = id
         self.url = url
         self.title = title
@@ -54,6 +56,7 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
         self.beatPhase = beatPhase
         self.beatsPerBar = beatsPerBar
         self.barsPerPhrase = barsPerPhrase
+        self.firstKick = firstKick
         self.musicalKey = musicalKey
     }
 }

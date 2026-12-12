@@ -52,6 +52,19 @@ public enum KickDetector {
         return onset
     }
 
+    /// The first kick: where a song's beat really starts, after any intro that has none. With a grid the time is
+    /// snapped onto the beat it belongs to, so a mix's cue stays on the grid. Nil when there is no clear kick.
+    public static func firstKick(samples: [Float], sampleRate: Double, grid: BeatGrid? = nil) -> TimeInterval? {
+        let envelope = onsetEnvelope(samples: samples, sampleRate: sampleRate)
+        guard !envelope.isEmpty, let loudest = envelope.max(), loudest > 0 else { return nil }
+        // A kick is an attack at least a third as strong as the strongest one: the noise floor never gets there.
+        guard let frame = envelope.firstIndex(where: { $0 >= loudest * 0.35 }) else { return nil }
+        let time = Double(frame) / frameRate
+        guard let grid, grid.bpm > 0, grid.secondsPerBeat.isFinite else { return time }
+        let snapped = grid.beatTime(Int(((time - grid.firstBeat) / grid.secondsPerBeat).rounded()))
+        return abs(snapped - time) <= grid.secondsPerBeat / 4 ? snapped : time
+    }
+
     /// Moves the grid's phase onto the kick attacks, by at most a quarter of a beat. Leaves it alone when the
     /// kick is not clearly somewhere else.
     public static func refinePhase(samples: [Float], sampleRate: Double, grid: BeatGrid) -> BeatGrid {

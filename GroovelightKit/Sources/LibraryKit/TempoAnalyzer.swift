@@ -9,10 +9,13 @@ import UniformTypeIdentifiers
 public struct AudioAnalysis: Sendable, Equatable, Codable {
     public var grid: BeatGrid?
     public var key: KeyEstimate?
+    /// Where the first kick is: the cue a DJ starts the song from, after any intro without one.
+    public var firstKick: TimeInterval?
 
-    public init(grid: BeatGrid?, key: KeyEstimate?) {
+    public init(grid: BeatGrid?, key: KeyEstimate?, firstKick: TimeInterval? = nil) {
         self.grid = grid
         self.key = key
+        self.firstKick = firstKick
     }
 }
 
@@ -40,7 +43,8 @@ public enum TempoAnalyzer {
             grid = found
         }
         let key = samples.flatMap { KeyDetector.detect(samples: $0.samples, sampleRate: $0.rate) }
-        return AudioAnalysis(grid: grid, key: key)
+        let firstKick = samples.flatMap { KickDetector.firstKick(samples: $0.samples, sampleRate: $0.rate, grid: grid) }
+        return AudioAnalysis(grid: grid, key: key, firstKick: firstKick)
     }
 
     /// How many bars a phrase lasts (4, 8, 16, 32 or 64), from up to `seconds` of the file and an existing grid.
@@ -172,10 +176,11 @@ public extension LibraryDatabase {
             try db.execute(sql: """
                 UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoFailedAt = NULL, tempoAnalysisVersion = ?,
                 phraseCheckedAt = NULL, beatPhase = ?, beatsPerBar = ?,
-                barsPerPhrase = ?, keyTonic = ?, keyMinor = ? WHERE id = ?
+                barsPerPhrase = ?, firstKickAt = ?, keyTonic = ?, keyMinor = ? WHERE id = ?
                 """, arguments: [analysis.grid.map { Int($0.bpm.rounded()) }, Date.now, Self.analysisVersion,
                                  analysis.grid?.firstBeat, analysis.grid?.beatsPerBar, analysis.grid?.barsPerPhrase,
-                                 analysis.key?.key.tonic, analysis.key.map { $0.key.isMinor }, trackId])
+                                 analysis.firstKick, analysis.key?.key.tonic,
+                                 analysis.key.map { $0.key.isMinor }, trackId])
         }
     }
 

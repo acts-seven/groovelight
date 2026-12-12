@@ -13,6 +13,7 @@ struct PlaybackSettings: View {
     @AppStorage(PlaybackPrefs.autoMix) private var autoMix = false
     @AppStorage(PlaybackPrefs.mixLength) private var mixLength = 30.0
     @AppStorage(PlaybackPrefs.tempoAnalysis) private var tempoAnalysis = false
+    @AppStorage(PlaybackPrefs.cueAtFirstKick) private var cueAtFirstKick = true
     @AppStorage(PlaybackPrefs.normalization) private var normalization = VolumeNormalization.off
     @AppStorage(PlaybackPrefs.rate) private var rate = 1.0
     @AppStorage(PlaybackPrefs.bitPerfect) private var bitPerfect = false
@@ -94,6 +95,8 @@ struct PlaybackSettings: View {
                     }
                     Toggle("Keep albums gapless", isOn: $skipsAlbum)
                     Toggle("Detect BPM in the background", isOn: $tempoAnalysis)
+                    Toggle("Start songs at the first kick", isOn: $cueAtFirstKick)
+                        .help("A song starts on its first kick instead of in the intro before it, and a mix brings the next song in on its first kick too.")
                     Toggle("Beatmatch the crossfade", isOn: $beatmatch)
                         .disabled(autoMix)
                     if beatmatch {
@@ -200,6 +203,7 @@ struct PlaybackSettings: View {
         .onChange(of: autoMix) { _, _ in PlaybackPrefs.apply(to: model.player) }
         .onChange(of: mixLength) { _, _ in PlaybackPrefs.apply(to: model.player) }
         .onChange(of: tempoAnalysis) { model.tempo.setEnabled(tempoAnalysis) }
+        .onChange(of: cueAtFirstKick) { model.player.cueAtFirstKick = cueAtFirstKick }
         .onChange(of: normalization) {
             model.player.normalization = normalization
             model.loudness.setEnabled(normalization != .off)

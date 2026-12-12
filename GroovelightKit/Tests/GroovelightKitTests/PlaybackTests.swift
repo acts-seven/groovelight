@@ -178,6 +178,28 @@ struct PlaybackTests {
         player.stop()
     }
 
+    @Test(.timeLimit(.minutes(1))) func aSongStartsOnItsFirstKick() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-cue-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(6, albums: ["X", "Y"], in: directory).map { item in
+            PlayableItem(id: item.id, url: item.url, title: item.title, artist: item.artist, album: item.album,
+                         duration: item.duration, albumKey: item.albumKey, trackGain: item.trackGain, firstKick: 2.0)
+        }
+        let player = PlaybackController()
+        player.volume = 0
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(player.currentTime > 1.8 && player.currentTime < 3.2,
+                "playback should start at the first kick, was \\(player.currentTime)")
+        player.stop()
+
+        // A position asked for (a queue taken over from another device) wins over the cue.
+        player.play(items, position: 4.5)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(player.currentTime > 4.3, "a requested position wins, was \\(player.currentTime)")
+        player.stop()
+    }
+
     @Test(.timeLimit(.minutes(1))) func clearUpNextKeepsTheSongPlaying() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-clear-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

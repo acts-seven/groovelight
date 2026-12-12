@@ -58,6 +58,8 @@ public struct Track: Codable, Hashable, Sendable, Identifiable, FetchableRecord,
     public var beatPhase: Double? = nil
     public var beatsPerBar: Int? = nil
     public var barsPerPhrase: Int? = nil
+    /// Where the first kick is (seconds): the cue a song is started from.
+    public var firstKickAt: Double? = nil
     /// Detected key (tonic 0...11 with C = 0, and minor or major), nil when unknown.
     public var keyTonic: Int? = nil
     public var keyMinor: Bool? = nil

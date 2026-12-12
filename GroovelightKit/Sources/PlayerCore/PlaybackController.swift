@@ -127,6 +127,8 @@ public final class PlaybackController {
     /// Bars in one mix phrase (8, 16 or 32): a beat-matched mix overlaps exactly this many bars, so the
     /// incoming song's first beat lands on the first bar of the outgoing song's last phrase.
     public var mixPhraseBars: Int = 16
+    /// Start a song (and bring one into a mix) on its first kick, rather than in whatever intro comes before it.
+    public var cueAtFirstKick = true
     /// Where in the current song a requested mix will start (the next phrase boundary), while it waits.
     public private(set) var pendingMixStart: TimeInterval?
     /// How long a manual mix waits for the phrase boundary before settling for the next bar.
@@ -401,6 +403,10 @@ public final class PlaybackController {
             let decoder = try Self.makeDecoder(for: item)
             if bitPerfect { prepareDevice(for: decoder) }
             deck.setGain(gain(for: item))
+            // A song starts on its first kick, not in an intro that has none. A position asked for wins.
+            if cueAtFirstKick, pendingStartTime == nil, let firstKick = item.firstKick, firstKick > 0 {
+                pendingStartTime = max(0, firstKick - 0.02)
+            }
             // A song taken over from another device starts where it was: the decoder is moved there before it plays,
             // rather than playing from the start and jumping (a click, then a retry every tick until the engine seeks).
             let startedAt = Self.seekBeforePlaying(decoder, to: pendingStartTime)
@@ -630,6 +636,7 @@ public final class PlaybackController {
             incomingStart = plan.incomingStart
             ratio = plan.tempoRatio
         }
+        if cueAtFirstKick, let firstKick = next.firstKick, firstKick > incomingStart { incomingStart = firstKick }
         let startedAt = Self.seekBeforePlaying(decoder, to: ratio == nil ? nil : incomingStart)
         beginCrossfade(next: next, outgoing: deck, incoming: decks[1 - activeIndex], decoder: decoder,
                        length: 30, incomingStart: startedAt ?? 0,
@@ -706,6 +713,8 @@ public final class PlaybackController {
             incomingStart = plan.incomingStart
             ratio = plan.tempoRatio
         }
+        // The incoming song enters on its first kick, not in an intro that has none.
+        if cueAtFirstKick, let firstKick = next.firstKick, firstKick > incomingStart { incomingStart = firstKick }
         let startedAt = Self.seekBeforePlaying(decoder, to: ratio == nil ? nil : incomingStart)
         beginCrossfade(next: next, outgoing: outgoing, incoming: incoming, decoder: decoder,
                        length: length, incomingStart: startedAt ?? 0,

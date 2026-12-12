@@ -14,6 +14,8 @@ enum PlaybackPrefs {
     /// Bars in one mix phrase (8, 16 or 32): the overlap of a beat-matched mix.
     static let mixPhraseBars = "player.mixPhraseBars"
     static let tempoAnalysis = "player.tempoAnalysis"
+    /// Start songs on their first kick.
+    static let cueAtFirstKick = "player.cueAtFirstKick"
     static let normalization = "player.normalization"
     static let rate = "player.rate"
     static let bitPerfect = "player.bitPerfect"
@@ -23,7 +25,7 @@ enum PlaybackPrefs {
     static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     static func register() {
-        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true, beatmatch: false, bassSwap: true, autoMix: false, mixLength: 30.0, mixPhraseBars: 16, tempoAnalysis: true,
+        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true, beatmatch: false, bassSwap: true, autoMix: false, mixLength: 30.0, mixPhraseBars: 16, tempoAnalysis: true, cueAtFirstKick: true,
                                                   normalization: VolumeNormalization.off.rawValue, rate: 1.0,
                                                   bitPerfect: false, exclusive: false, readAhead: false])
     }
@@ -45,6 +47,7 @@ enum PlaybackPrefs {
         }
         let bars = defaults.integer(forKey: mixPhraseBars)
         player.mixPhraseBars = [8, 16, 32].contains(bars) ? bars : 16
+        player.cueAtFirstKick = defaults.bool(forKey: cueAtFirstKick)
         player.normalization = VolumeNormalization(rawValue: defaults.string(forKey: normalization) ?? "") ?? .off
         player.rate = Float(defaults.double(forKey: rate))
         player.exclusiveAccess = defaults.bool(forKey: exclusive)

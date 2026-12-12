@@ -57,6 +57,26 @@ struct KickDetectorTests {
         #expect(abs(same.firstBeat - grid.firstBeat) < 0.02)
     }
 
+    @Test func firstKickIsWhereTheBeatReallyStarts() {
+        let rate = 44_100.0
+        // Two seconds of quiet pad, then kicks every half second: the cue is the first kick, not the start of the file.
+        var samples = kickTrack(kicks: stride(from: 2.0, to: 9.0, by: 0.5).map { $0 }, seconds: 10, sampleRate: rate)
+        for i in 0..<Int(1.9 * rate) { samples[i] = 0.05 * sin(2 * .pi * 400 * Float(i) / Float(rate)) }
+        let grid = BeatGrid(bpm: 120, firstBeat: 2.0)
+        let cue = KickDetector.firstKick(samples: samples, sampleRate: rate, grid: grid)
+        let time = try? #require(cue)
+        #expect(time != nil)
+        #expect(abs((time ?? 0) - 2.0) < 0.03, "the cue should be the first kick, was \\(time ?? -1)")
+    }
+
+    @Test func firstKickWithoutAGridIsTheRawOnset() {
+        let rate = 44_100.0
+        let samples = kickTrack(kicks: [3.25, 3.75, 4.25], seconds: 6, sampleRate: rate)
+        let cue = KickDetector.firstKick(samples: samples, sampleRate: rate)
+        #expect(cue != nil)
+        #expect(abs((cue ?? 0) - 3.25) < 0.03)
+    }
+
     @Test func beatStrengthsShowWhereTheKickSitsInTheBar() {
         let rate = 44_100.0
         // Kicks on beats 1 and 3 only (a half-time feel), 120 BPM from 0.5 s.

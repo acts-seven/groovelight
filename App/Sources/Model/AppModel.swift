@@ -444,6 +444,7 @@ final class AppModel {
                      trackGain: track.replayGainTrackGain ?? track.loudness.map(LoudnessMeter.gain(forLoudness:)),
                      albumGain: track.replayGainAlbumGain, bitDepth: track.bitDepth, bpm: track.bpm.map(Double.init),
                      beatPhase: track.beatPhase, beatsPerBar: track.beatsPerBar, barsPerPhrase: track.barsPerPhrase,
+                     firstKick: track.firstKickAt,
                      musicalKey: track.keyTonic.map { MusicalKey(tonic: $0, isMinor: track.keyMinor ?? false) })
     }
 

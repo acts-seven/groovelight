@@ -291,6 +291,16 @@ public final class LibraryDatabase: Sendable {
                 t.add(column: "tempoFailedAt", .datetime)
             }
         }
+        migrator.registerMigration("v20-firstKick") { db in
+            // Where a song's first kick is: the cue point, so playback starts on the beat rather than in the intro.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "firstKickAt", .double)
+            }
+        }
+        migrator.registerMigration("v21-firstKickCue") { db in
+            // Songs measured before the cue point existed are measured again, so they start on their first kick too.
+            try db.execute(sql: "UPDATE track SET tempoAnalysisVersion = 1 WHERE tempoCheckedAt IS NOT NULL AND firstKickAt IS NULL")
+        }
         return migrator
     }
 

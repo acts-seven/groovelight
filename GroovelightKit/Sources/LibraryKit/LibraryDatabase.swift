@@ -275,6 +275,15 @@ public final class LibraryDatabase: Sendable {
             }
             try LibraryDatabase.refreshComposerGroups(db)
         }
+        migrator.registerMigration("v19-kickAnchoredAnalysis") { db in
+            // Which analysis a song's grid came from (older grids sit on broadband onsets, not on the kick), and
+            // when its phrase length was last measured.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "tempoAnalysisVersion", .integer)
+                t.add(column: "phraseCheckedAt", .datetime)
+            }
+            try db.execute(sql: "UPDATE track SET tempoAnalysisVersion = 1 WHERE tempoCheckedAt IS NOT NULL")
+        }
         migrator.registerMigration("v18-tempoFailed") { db in
             // When a song's file could not be read at all (empty, truncated, a format no decoder opens).
             // The analysis pass leaves it alone for a week instead of retrying it on every pass.

@@ -1,3 +1,4 @@
+import BeatKit
 import Foundation
 import LibraryKit
 import PlayerCore
@@ -67,6 +68,11 @@ final class TempoStore {
                 self.priority = []
                 markedThisBatch = 0
                 let skipped = self.skipped
+                // Songs about to play that have a grid but no phrase length yet: each takes minutes of audio.
+                let phraseIds = (try? await database.writer.read { try LibraryDatabase.trackIdsNeedingPhrase($0, among: wanted) }) ?? []
+                for id in phraseIds where !Task.isCancelled {
+                    await self.measurePhrase(trackId: id, isPlayingSong: id == wanted.first)
+                }
                 var ids = (try? await database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, among: wanted) }) ?? []
                 let fromBacklog = ids.isEmpty
                 if fromBacklog {
@@ -132,6 +138,35 @@ final class TempoStore {
             }
             self?.task = nil
             self?.isRunning = false
+        }
+    }
+
+    /// Measures how many bars a phrase of a song lasts, from minutes of its audio, and stores it. The song
+    /// playing is only measured from memory (reading minutes of it off the drive while it plays is what made
+    /// playback stutter); the next song, and everything while paused, is read from disk.
+    private func measurePhrase(trackId: Int64, isPlayingSong: Bool) async {
+        guard let track = try? await database.writer.read({ try Track.fetchOne($0, key: trackId) }),
+              let bpm = track.bpm, bpm > 0, let phase = track.beatPhase else { return }
+        let grid = BeatGrid(bpm: Double(bpm), firstBeat: phase,
+                            beatsPerBar: track.beatsPerBar ?? 4, barsPerPhrase: track.barsPerPhrase ?? 8)
+        let (url, start, end) = (track.url, track.startTime, track.endTime)
+        let data = ReadAhead.shared.data(for: url)
+        if data == nil, isPlayingSong, isPlaying() { return }
+        let analyzing = Task.detached(priority: .utility) {
+            Result { try TempoAnalyzer.phraseBars(url: url, start: start, end: end, seconds: 240, grid: grid, data: data) }
+        }
+        let result = await analyzing.value
+        switch result {
+        case .success(let bars?):
+            try? database.setPhraseBars(bars, trackId: trackId)
+            NSLog("Groovelight: %@ has %d-bar phrases", track.title, bars)
+        case .success(nil):
+            // Nothing stood out: keep what the song has and stop asking for it.
+            let kept = track.barsPerPhrase ?? 8
+            try? database.setPhraseBars(kept, trackId: trackId)
+            NSLog("Groovelight: no phrase length stood out for %@, keeping %d bars", track.title, kept)
+        case .failure(let error):
+            NSLog("Groovelight: phrase length of %@ could not be measured: %@", track.title, String(describing: error))
         }
     }
 

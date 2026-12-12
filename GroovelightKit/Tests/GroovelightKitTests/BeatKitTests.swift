@@ -302,6 +302,39 @@ struct TempoDatabaseTests {
         #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).measured == 1)
     }
 
+    @Test func phraseLengthIsStoredAndAskedForOnce() throws {
+        let database = try LibraryDatabaseTests.seeded()
+        let id = try database.trackLocations().map(\.id)[0]
+        try database.setAnalysis(AudioAnalysis(grid: BeatGrid(bpm: 128, firstBeat: 0.25), key: nil), trackId: id)
+        #expect(try database.writer.read { try LibraryDatabase.trackIdsNeedingPhrase($0, among: [id]) } == [id])
+
+        try database.setPhraseBars(16, trackId: id)
+        #expect(try database.writer.read { try LibraryDatabase.trackIdsNeedingPhrase($0, among: [id]) }.isEmpty)
+        let bars = try database.writer.read { db in
+            try Int.fetchOne(db, sql: "SELECT barsPerPhrase FROM track WHERE id = ?", arguments: [id])
+        }
+        #expect(bars == 16)
+
+        // A new analysis moves the grid, so the phrase length is measured again.
+        try database.setAnalysis(AudioAnalysis(grid: BeatGrid(bpm: 128, firstBeat: 0.3), key: nil), trackId: id)
+        #expect(try database.writer.read { try LibraryDatabase.trackIdsNeedingPhrase($0, among: [id]) } == [id])
+    }
+
+    @Test func aGridFromAnOlderAnalysisIsMeasuredAgain() throws {
+        let database = try LibraryDatabaseTests.seeded()
+        let id = try database.trackLocations().map(\.id)[0]
+        try database.setAnalysis(AudioAnalysis(grid: BeatGrid(bpm: 128, firstBeat: 0.25), key: nil), trackId: id)
+        #expect(!(try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, limit: 10) }).contains(id))
+        #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).measured == 1)
+
+        // An older analysis sits on broadband onsets rather than on the kick: it comes back to the backlog.
+        try database.writer.write { db in
+            try db.execute(sql: "UPDATE track SET tempoAnalysisVersion = 1 WHERE id = ?", arguments: [id])
+        }
+        #expect((try database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, limit: 10) }).contains(id))
+        #expect((try database.writer.read { try LibraryDatabase.tempoProgress($0) }).measured == 0)
+    }
+
     @Test func aSuccessfulAnalysisClearsTheFailedMark() throws {
         let database = try LibraryDatabaseTests.seeded()
         let id = try database.trackLocations().map(\.id)[1]

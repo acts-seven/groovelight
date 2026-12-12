@@ -117,9 +117,28 @@ public enum DownbeatDetector {
             }
         }
 
-        // Score the eight positions in a bar.
+        // Score the eight positions in a bar: where the music changes, and where the kick is.
         var buckets = [Double](repeating: 0, count: 8)
         for j in 0..<count where novelty[j] > 0 { buckets[j % 8] += novelty[j] }
+        // The kick's vote: the bar starts where the kick is. With a kick on every beat this only rules the
+        // off-beats out; with a kick on one and three it picks the bar.
+        let kick = KickDetector.onsetEnvelope(samples: samples, sampleRate: sampleRate)
+        if !kick.isEmpty {
+            var sums = [Double](repeating: 0, count: 8)
+            var counts = [Int](repeating: 0, count: 8)
+            for j in 0..<count {
+                let frame = Int((base + Double(j) * half) * KickDetector.frameRate)
+                guard frame >= 0, frame < kick.count else { continue }
+                var strongest = 0.0
+                for f in max(0, frame - 3)...min(kick.count - 1, frame + 3) { strongest = max(strongest, kick[f]) }
+                sums[j % 8] += strongest
+                counts[j % 8] += 1
+            }
+            let means = (0..<8).map { counts[$0] > 0 ? sums[$0] / Double(counts[$0]) : 0 }
+            if let loudest = means.max(), loudest > 0 {
+                for i in 0..<8 { buckets[i] += 1.5 * means[i] / loudest }
+            }
+        }
         guard let winner = buckets.indices.max(by: { buckets[$0] < buckets[$1] }), buckets[winner] > 0 else {
             return DownbeatResult(grid: grid, confidence: 1, phraseStarts: [])
         }
@@ -130,9 +149,9 @@ public enum DownbeatDetector {
             return DownbeatResult(grid: grid, confidence: confidence, phraseStarts: [])
         }
 
-        // An odd winner is a half-beat: move the whole grid onto it. Whole beats only renumber beat 1,
-        // which shifts phrase boundaries without changing the beat times.
-        let anchor = base + Double((winner + 1) / 2) * grid.secondsPerBeat
+        // The anchor moves onto the winning position. A whole beat only renumbers beat 1, which shifts
+        // phrase boundaries without changing the beat times; a half-beat moves the grid onto the kick.
+        let anchor = base + Double(winner) * half
         let adjusted = BeatGrid(bpm: grid.bpm, firstBeat: anchor, confidence: grid.confidence,
                                 beatsPerBar: grid.beatsPerBar, barsPerPhrase: grid.barsPerPhrase)
         let strongest = fourBar.max() ?? 0

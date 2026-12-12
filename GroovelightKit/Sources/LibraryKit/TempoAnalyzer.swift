@@ -21,14 +21,34 @@ public enum TempoAnalyzer {
     /// Analyzes at most `maxSeconds` of the file (the start, which is what a DJ cues from).
     /// Returns no grid for silence, a tempo out of range, or too little audio. `data` spares reading the disk.
     /// Tempo and key come from the same decoded samples, so one pass measures both.
+    ///
+    /// The grid is anchored on the kick: the phase is moved onto the kick attacks, and the bar starts where
+    /// the kick and the music's changes agree. How many bars a phrase lasts needs minutes of audio, so it is
+    /// measured separately, by `phraseBars(url:grid:)`.
     public static func analyzeDetailed(url: URL, start: Double? = nil, end: Double? = nil,
                                        maxSeconds: Double = 30, data: Data? = nil) throws -> AudioAnalysis {
         let samples = try decode(url: url, start: start, end: end, maxSeconds: maxSeconds, data: data)
         let estimated = samples.flatMap { TempoEstimator.estimate(samples: $0.samples, sampleRate: $0.rate) }
-        // The comb finds a beat; novelty finds which beat of the bar is 1, so phrase-aligned fades land musically.
-        let grid = samples.flatMap { s in estimated.map { DownbeatDetector.adjust(samples: s.samples, sampleRate: s.rate, grid: $0)?.grid ?? $0 } }
+        var grid = estimated
+        if let samples, var found = grid {
+            // Beats sit on the kick attacks.
+            found = KickDetector.refinePhase(samples: samples.samples, sampleRate: samples.rate, grid: found)
+            // The comb finds a beat; the kick and the music's changes find which beat of the bar is 1.
+            if let adjusted = DownbeatDetector.adjust(samples: samples.samples, sampleRate: samples.rate, grid: found) {
+                found = adjusted.grid
+            }
+            grid = found
+        }
         let key = samples.flatMap { KeyDetector.detect(samples: $0.samples, sampleRate: $0.rate) }
         return AudioAnalysis(grid: grid, key: key)
+    }
+
+    /// How many bars a phrase lasts (4, 8, 16, 32 or 64), from up to `seconds` of the file and an existing grid.
+    /// Sections that long take minutes of audio, which is why this is a pass of its own.
+    public static func phraseBars(url: URL, start: Double? = nil, end: Double? = nil, seconds: Double = 240,
+                                  grid: BeatGrid, data: Data? = nil) throws -> Int? {
+        guard let samples = try decode(url: url, start: start, end: end, maxSeconds: seconds, data: data) else { return nil }
+        return PhraseDetector.phraseBars(samples: samples.samples, sampleRate: samples.rate, grid: grid)
     }
 
     /// Tempo only (the older API, kept for callers that do not need a key).
@@ -109,10 +129,17 @@ public enum TempoAnalyzer {
 }
 
 public extension LibraryDatabase {
+    /// The analysis a song's grid must come from to count as measured. Version 2 anchors the grid on the kick
+    /// and the bar start on the kick's pattern; a hand-corrected grid counts as current too.
+    static let analysisVersion = 2
+
     /// Stores a measured tempo on a track (the file's own tag is not rewritten).
     func setBPM(_ bpm: Int?, trackId: Int64) throws {
         try writer.write { db in
-            try db.execute(sql: "UPDATE track SET bpm = ?, tempoCheckedAt = ? WHERE id = ?", arguments: [bpm, Date.now, trackId])
+            try db.execute(sql: """
+                UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoAnalysisVersion = ?, phraseCheckedAt = NULL
+                WHERE id = ?
+                """, arguments: [bpm, Date.now, Self.analysisVersion, trackId])
         }
     }
 
@@ -120,7 +147,8 @@ public extension LibraryDatabase {
     func clearTempoForReanalysis() throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET tempoCheckedAt = NULL, tempoFailedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
+                UPDATE track SET tempoCheckedAt = NULL, tempoFailedAt = NULL, tempoAnalysisVersion = NULL,
+                phraseCheckedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
                 barsPerPhrase = NULL, keyTonic = NULL, keyMinor = NULL WHERE bpm IS NOT NULL
                 """)
         }
@@ -131,9 +159,10 @@ public extension LibraryDatabase {
         try writer.write { db in
             try db.execute(sql: """
                 UPDATE track SET bpm = ?, beatPhase = ?, beatsPerBar = ?, barsPerPhrase = ?,
-                tempoCheckedAt = COALESCE(tempoCheckedAt, ?) WHERE id = ?
+                tempoCheckedAt = COALESCE(tempoCheckedAt, ?), tempoAnalysisVersion = ?, phraseCheckedAt = NULL
+                WHERE id = ?
                 """, arguments: [Int(grid.bpm.rounded()), grid.firstBeat, grid.beatsPerBar, grid.barsPerPhrase,
-                                 Date.now, trackId])
+                                 Date.now, Self.analysisVersion, trackId])
         }
     }
 
@@ -141,9 +170,10 @@ public extension LibraryDatabase {
     func setAnalysis(_ analysis: AudioAnalysis, trackId: Int64) throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoFailedAt = NULL, beatPhase = ?, beatsPerBar = ?,
+                UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoFailedAt = NULL, tempoAnalysisVersion = ?,
+                phraseCheckedAt = NULL, beatPhase = ?, beatsPerBar = ?,
                 barsPerPhrase = ?, keyTonic = ?, keyMinor = ? WHERE id = ?
-                """, arguments: [analysis.grid.map { Int($0.bpm.rounded()) }, Date.now,
+                """, arguments: [analysis.grid.map { Int($0.bpm.rounded()) }, Date.now, Self.analysisVersion,
                                  analysis.grid?.firstBeat, analysis.grid?.beatsPerBar, analysis.grid?.barsPerPhrase,
                                  analysis.key?.key.tonic, analysis.key.map { $0.key.isMinor }, trackId])
         }
@@ -153,9 +183,18 @@ public extension LibraryDatabase {
     func clearTempo(trackId: Int64) throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET tempoCheckedAt = NULL, tempoFailedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
+                UPDATE track SET tempoCheckedAt = NULL, tempoFailedAt = NULL, tempoAnalysisVersion = NULL,
+                phraseCheckedAt = NULL, beatPhase = NULL, beatsPerBar = NULL,
                 barsPerPhrase = NULL, keyTonic = NULL, keyMinor = NULL WHERE id = ?
                 """, arguments: [trackId])
+        }
+    }
+
+    /// Stores how many bars a phrase of this song lasts, measured from minutes of its audio.
+    func setPhraseBars(_ bars: Int, trackId: Int64) throws {
+        try writer.write { db in
+            try db.execute(sql: "UPDATE track SET barsPerPhrase = ?, phraseCheckedAt = ? WHERE id = ?",
+                           arguments: [bars, Date.now, trackId])
         }
     }
 
@@ -174,10 +213,11 @@ public extension LibraryDatabase {
     /// read is left out for a week, so one broken file cannot stall the pass.
     static func trackIdsNeedingTempo(_ db: Database, limit: Int) throws -> [Int64] {
         try Int64.fetchAll(db, sql: """
-            SELECT id FROM track WHERE tempoCheckedAt IS NULL
+            SELECT id FROM track WHERE (tempoCheckedAt IS NULL
+            OR tempoAnalysisVersion IS NULL OR tempoAnalysisVersion < ?)
             AND (tempoFailedAt IS NULL OR tempoFailedAt < datetime('now', '-7 days'))
             ORDER BY dateAdded DESC LIMIT ?
-            """, arguments: [limit])
+            """, arguments: [analysisVersion, limit])
     }
 
     /// Which of `ids` still need measuring.
@@ -185,8 +225,19 @@ public extension LibraryDatabase {
         guard !ids.isEmpty else { return [] }
         let found = Set(try Int64.fetchAll(db, sql: """
             SELECT id FROM track WHERE id IN (\(ids.map { _ in "?" }.joined(separator: ",")))
-            AND tempoCheckedAt IS NULL
+            AND (tempoCheckedAt IS NULL OR tempoAnalysisVersion IS NULL OR tempoAnalysisVersion < ?)
             AND (tempoFailedAt IS NULL OR tempoFailedAt < datetime('now', '-7 days'))
+            """, arguments: StatementArguments(ids + [analysisVersion])))
+        return ids.filter(found.contains)
+    }
+
+    /// Which of `ids` have a measured grid but no phrase length yet.
+    static func trackIdsNeedingPhrase(_ db: Database, among ids: [Int64]) throws -> [Int64] {
+        guard !ids.isEmpty else { return [] }
+        let found = Set(try Int64.fetchAll(db, sql: """
+            SELECT id FROM track WHERE id IN (\(ids.map { _ in "?" }.joined(separator: ",")))
+            AND phraseCheckedAt IS NULL AND tempoCheckedAt IS NOT NULL
+            AND bpm IS NOT NULL AND beatPhase IS NOT NULL
             """, arguments: StatementArguments(ids)))
         return ids.filter(found.contains)
     }
@@ -196,7 +247,10 @@ public extension LibraryDatabase {
     /// waiting out the week after a file could not be read. This is the progress row.
     static func tempoProgress(_ db: Database) throws -> (measured: Int, total: Int, failed: Int) {
         let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
-        let measured = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track WHERE tempoCheckedAt IS NOT NULL") ?? 0
+        let measured = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM track WHERE tempoCheckedAt IS NOT NULL
+            AND tempoAnalysisVersion IS NOT NULL AND tempoAnalysisVersion >= ?
+            """, arguments: [analysisVersion]) ?? 0
         let failed = try Int.fetchOne(db, sql: """
             SELECT COUNT(*) FROM track WHERE tempoCheckedAt IS NULL
             AND tempoFailedAt IS NOT NULL AND tempoFailedAt >= datetime('now', '-7 days')

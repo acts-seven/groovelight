@@ -199,11 +199,13 @@ final class AppModel {
             self.topUpAutoMixQueue()
             self.prefetchLyrics(trackId: item.id)
             self.lastfm.started(item)
+            let upcoming = [item.id] + (self.player.queue.nextForAutoAdvance.map { [$0.id] } ?? [])
             // Unmeasured songs about to play are measured first, so their level is right next time.
             if self.player.normalization != .off, item.trackGain == nil {
-                self.loudness.prioritize([item.id] + (self.player.queue.nextForAutoAdvance.map { [$0.id] } ?? []))
-                self.tempo.prioritize([item.id] + (self.player.queue.nextForAutoAdvance.map { [$0.id] } ?? []))
+                self.loudness.prioritize(upcoming)
             }
+            // The songs about to be mixed are measured first, so their grid and phrase length are ready for it.
+            self.tempo.prioritize(upcoming)
         }
         player.onItemFinished = { [weak self] item, listened in
             self?.recordListen(item: item, seconds: listened)
@@ -452,11 +454,14 @@ final class AppModel {
 
     func playNext(_ tracks: [Track]) {
         player.playNext(tracks.map(playableItem))
+        // The songs about to play are measured first, so their grid and phrase length are ready for the mix.
+        tempo.prioritize(tracks.prefix(3).compactMap(\.id))
     }
 
     /// Adds songs to the end of Up Next.
     func addToUpNext(_ tracks: [Track]) {
         player.playLater(tracks.map(playableItem))
+        tempo.prioritize(tracks.prefix(3).compactMap(\.id))
     }
 
     // MARK: - Auto Mix queue
@@ -549,6 +554,8 @@ final class AppModel {
                                             genreChangesInLastSongs: genreChangesInLastSongs, now: now),
               let track = try? await database.writer.read({ db in try Track.fetchOne(db, key: pick.id) }) else { return false }
         player.playLater([playableItem(for: track)])
+        // Measured while it is waiting: its grid and phrase length are ready when its turn comes.
+        tempo.prioritize([pick.id])
         autoMixReasons[pick.id] = Self.reason(for: pick, from: currentCandidate)
         NSLog("Auto Mix: queued %@ - %@", track.title, Self.reason(for: pick, from: currentCandidate))
         if let genre = pick.genre, !genre.isEmpty, autoMixGenres.last != genre {

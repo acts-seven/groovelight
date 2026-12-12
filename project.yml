@@ -9,7 +9,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.9.14"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "14"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
   GroovelightKit:
@@ -85,8 +85,8 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         # Updates (Sparkle): the appcast published with each GitHub release, signed with the EdDSA key below.
-        SUFeedURL: https://github.com/irwingbraga/groovelight/releases/latest/download/appcast.xml
-        SUPublicEDKey: twg01yBaUF9k29yow7s+wAGu5Iucbw7btMg2Panx7D0=
+        SUFeedURL: https://github.com/acts-seven/groovelight/releases/latest/download/appcast.xml
+        SUPublicEDKey: Wym6uFHSK9ckipiADwnaKTmozNFAelvU8sRiV3jfqxo=
         SUEnableInstallerLauncherService: true
         # Music the app can be opened with (Open With, the Dock icon, the command line tool): imported. Alternate, so
         # Groovelight never becomes the default app for these.

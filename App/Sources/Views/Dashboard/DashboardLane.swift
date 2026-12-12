@@ -116,7 +116,7 @@ struct DeckLane {
     var details: String {
         guard let item else { return "—" }
         var parts: [String] = []
-        if let bpm = item.bpm, bpm > 0 { parts.append("\(Int(bpm.rounded())) BPM") }
+        if let bpm = item.bpm, bpm > 0 { parts.append("\(dashboardTempoText(bpm)) BPM") }
         if let key = item.musicalKey { parts.append(key.camelot) }
         return parts.isEmpty ? "Tempo not measured" : parts.joined(separator: " · ")
     }

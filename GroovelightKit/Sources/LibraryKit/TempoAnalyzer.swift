@@ -141,9 +141,9 @@ public extension LibraryDatabase {
     func setBPM(_ bpm: Int?, trackId: Int64) throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoAnalysisVersion = ?, phraseCheckedAt = NULL
-                WHERE id = ?
-                """, arguments: [bpm, Date.now, Self.analysisVersion, trackId])
+                UPDATE track SET bpm = ?, bpmExact = ?, tempoCheckedAt = ?, tempoAnalysisVersion = ?,
+                phraseCheckedAt = NULL WHERE id = ?
+                """, arguments: [bpm, bpm.map(Double.init), Date.now, Self.analysisVersion, trackId])
         }
     }
 
@@ -162,10 +162,10 @@ public extension LibraryDatabase {
     func setGrid(_ grid: BeatGrid, trackId: Int64) throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET bpm = ?, beatPhase = ?, beatsPerBar = ?, barsPerPhrase = ?,
+                UPDATE track SET bpm = ?, bpmExact = ?, beatPhase = ?, beatsPerBar = ?, barsPerPhrase = ?,
                 tempoCheckedAt = COALESCE(tempoCheckedAt, ?), tempoAnalysisVersion = ?, phraseCheckedAt = NULL
                 WHERE id = ?
-                """, arguments: [Int(grid.bpm.rounded()), grid.firstBeat, grid.beatsPerBar, grid.barsPerPhrase,
+                """, arguments: [Int(grid.bpm.rounded()), grid.bpm, grid.firstBeat, grid.beatsPerBar, grid.barsPerPhrase,
                                  Date.now, Self.analysisVersion, trackId])
         }
     }
@@ -174,10 +174,11 @@ public extension LibraryDatabase {
     func setAnalysis(_ analysis: AudioAnalysis, trackId: Int64) throws {
         try writer.write { db in
             try db.execute(sql: """
-                UPDATE track SET bpm = ?, tempoCheckedAt = ?, tempoFailedAt = NULL, tempoAnalysisVersion = ?,
-                phraseCheckedAt = NULL, beatPhase = ?, beatsPerBar = ?,
+                UPDATE track SET bpm = ?, bpmExact = ?, tempoCheckedAt = ?, tempoFailedAt = NULL,
+                tempoAnalysisVersion = ?, phraseCheckedAt = NULL, beatPhase = ?, beatsPerBar = ?,
                 barsPerPhrase = ?, firstKickAt = ?, keyTonic = ?, keyMinor = ? WHERE id = ?
-                """, arguments: [analysis.grid.map { Int($0.bpm.rounded()) }, Date.now, Self.analysisVersion,
+                """, arguments: [analysis.grid.map { Int($0.bpm.rounded()) }, analysis.grid?.bpm, Date.now,
+                                 Self.analysisVersion,
                                  analysis.grid?.firstBeat, analysis.grid?.beatsPerBar, analysis.grid?.barsPerPhrase,
                                  analysis.firstKick, analysis.key?.key.tonic,
                                  analysis.key.map { $0.key.isMinor }, trackId])

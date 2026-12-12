@@ -146,8 +146,8 @@ final class TempoStore {
     /// playback stutter); the next song, and everything while paused, is read from disk.
     private func measurePhrase(trackId: Int64, isPlayingSong: Bool) async {
         guard let track = try? await database.writer.read({ try Track.fetchOne($0, key: trackId) }),
-              let bpm = track.bpm, bpm > 0, let phase = track.beatPhase else { return }
-        let grid = BeatGrid(bpm: Double(bpm), firstBeat: phase,
+              let bpm = track.bpmExact ?? track.bpm.map(Double.init), bpm > 0, let phase = track.beatPhase else { return }
+        let grid = BeatGrid(bpm: bpm, firstBeat: phase,
                             beatsPerBar: track.beatsPerBar ?? 4, barsPerPhrase: track.barsPerPhrase ?? 8)
         let (url, start, end) = (track.url, track.startTime, track.endTime)
         let data = ReadAhead.shared.data(for: url)

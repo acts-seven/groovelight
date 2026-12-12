@@ -13,7 +13,9 @@ public extension LibraryDatabase {
     /// the library out of memory. Most recently added first, at most `limit` rows.
     func autoMixCandidates(currentBPM: Double, excluding ids: [Int64], limit: Int) throws -> [AutoMixCandidate] {
         guard currentBPM > 0, limit > 0 else { return [] }
-        var conditions = ["bpm IS NOT NULL", "bpm > 0"]
+        // The exact tempo where there is one, the rounded one otherwise.
+        let bpmColumn = "COALESCE(bpmExact, bpm)"
+        var conditions = ["\(bpmColumn) IS NOT NULL", "\(bpmColumn) > 0"]
         var values: [(any DatabaseValueConvertible)?] = []
         if !ids.isEmpty {
             conditions.append("id NOT IN (\(Array(repeating: "?", count: ids.count).joined(separator: ", ")))")
@@ -21,7 +23,7 @@ public extension LibraryDatabase {
         }
         var bands: [String] = []
         for center in [currentBPM / 2, currentBPM, currentBPM * 2] where center >= 30 && center <= 300 {
-            bands.append("bpm BETWEEN ? AND ?")
+            bands.append("\(bpmColumn) BETWEEN ? AND ?")
             values.append(center / 1.12)
             values.append(center * 1.12)
         }
@@ -31,7 +33,7 @@ public extension LibraryDatabase {
         let statementArguments = StatementArguments(values)
         return try writer.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT id, bpm, keyTonic, keyMinor, genre, year, loudness,
+                SELECT id, COALESCE(bpmExact, bpm) AS bpmValue, keyTonic, keyMinor, genre, year, loudness,
                        COALESCE(NULLIF(TRIM(artist), ''), NULLIF(TRIM(albumArtist), ''), 'Unknown Artist') AS artist,
                        playCount, lastPlayedAt
                 FROM track
@@ -41,8 +43,8 @@ public extension LibraryDatabase {
                 """, arguments: statementArguments).map { row in
                 let tonic: Int? = row["keyTonic"]
                 let minor: Bool? = row["keyMinor"]
-                let bpm: Int = row["bpm"]
-                return AutoMixCandidate(id: row["id"], bpm: Double(bpm),
+                let bpm: Double = row["bpmValue"]
+                return AutoMixCandidate(id: row["id"], bpm: bpm,
                                         key: tonic.map { MusicalKey(tonic: $0, isMinor: minor ?? false) },
                                         genre: row["genre"], year: row["year"], loudness: row["loudness"],
                                         artist: row["artist"], playCount: row["playCount"],

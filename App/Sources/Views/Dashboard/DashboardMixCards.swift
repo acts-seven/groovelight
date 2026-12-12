@@ -177,7 +177,7 @@ private struct DashboardQueueRow: View {
     /// What the queue knows about the song: artist, and whatever was measured (tempo, key) or read from its tags (genre).
     private var details: String {
         var parts = [item.artist]
-        if let bpm = item.bpm, bpm > 0 { parts.append("\(Int(bpm.rounded())) BPM") }
+        if let bpm = item.bpm, bpm > 0 { parts.append("\(dashboardTempoText(bpm)) BPM") }
         if let key = item.musicalKey { parts.append(key.camelot) }
         if let genre, !genre.isEmpty { parts.append(genre) }
         return parts.joined(separator: " · ")

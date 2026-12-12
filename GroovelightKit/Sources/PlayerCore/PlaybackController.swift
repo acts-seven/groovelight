@@ -216,7 +216,7 @@ public final class PlaybackController {
     /// Which deck is playing the current song (the other one is fading out or idle).
     public var activeDeckIndex: Int { activeIndex }
     /// The current deck's playback rate (1 at normal speed), to map the waveform to song time.
-    public var currentDeckRate: Double { Double(deck.timePitch.bypass ? 1 : deck.timePitch.rate) }
+    public var currentDeckRate: Double { Double(deck.effectiveRate) }
     /// Recent loudness of a deck, oldest first, for the mini waveforms.
     public func recentLevels(deck index: Int) -> [Float] { decks[index].levelTap.snapshot().map(\.level) }
 
@@ -227,6 +227,12 @@ public final class PlaybackController {
     private var player: AudioPlayer { deck.player }
     /// The crossfade in progress: the deck fading out and the task moving the volumes.
     @ObservationIgnored private var fade: (outgoing: Deck, task: Task<Void, Never>)?
+    /// Whether the running mix brought the incoming song in at a matched speed (so it eases back afterwards).
+    @ObservationIgnored private var matchedTempo = false
+    /// Eases the pitch fader of the song that came in back to its own tempo.
+    @ObservationIgnored private var matchGlide: Task<Void, Never>?
+    /// How long the pitch fader takes to come back after a mix.
+    private static let matchGlideSeconds: Double = 12
     /// Whether a beat-matched mix into the next song is running, and how far through it we are (0...1).
     public private(set) var isMixing = false
     public private(set) var mixProgress: Double = 0
@@ -403,6 +409,9 @@ public final class PlaybackController {
             let decoder = try Self.makeDecoder(for: item)
             if bitPerfect { prepareDevice(for: decoder) }
             deck.setGain(gain(for: item))
+            // A song that starts fresh plays at its own tempo: the pitch fader goes back to the middle.
+            matchGlide?.cancel()
+            deck.setMatchRate(nil)
             // A song starts on its first kick, not in an intro that has none. A position asked for wins.
             if cueAtFirstKick, pendingStartTime == nil, let firstKick = item.firstKick, firstKick > 0 {
                 pendingStartTime = max(0, firstKick - 0.02)
@@ -590,6 +599,28 @@ public final class PlaybackController {
 
     /// The output level of each deck, for tests and diagnostics.
     var deckOutputVolumes: [Float] { decks.map { $0.player.mainMixerNode.outputVolume } }
+    /// The playback speed of each deck, for tests and diagnostics.
+    var deckRates: [Float] { decks.map { $0.timePitch.rate } }
+    /// Where each deck's pitch fader stands (1: off), for tests and diagnostics.
+    var deckMatchRates: [Float] { decks.map { $0.matchRate } }
+    /// Which deck is playing, for tests.
+    var currentDeckIndex: Int { activeIndex }
+
+    /// The tempo the song playing is really going at: its own BPM times the speed its deck runs at.
+    private var effectiveTempo: Double {
+        (queue.current?.bpm ?? 0) * Double(deck.effectiveRate)
+    }
+
+    /// The speed the next song must play at to sit on the current tempo, or nil when it cannot be matched within
+    /// the stretch limit (then it plays at its own speed and the set takes its tempo from it).
+    private func matchRate(for next: PlayableItem) -> Double? {
+        guard beatmatchEnabled, let incoming = next.bpm, incoming > 0 else { return nil }
+        let outgoing = effectiveTempo
+        guard outgoing > 0 else { return nil }
+        let raw = outgoing / MixPlanner.octaveAdjusted(incoming, nearest: outgoing)
+        guard raw >= 1 - MixPlanner.maxStretch, raw <= 1 + MixPlanner.maxStretch else { return nil }
+        return raw
+    }
 
     /// Moves the crossfader by hand. Dragging it away from the playing deck starts the next song so there
     /// is something to blend into; dragging it during an automatic mix takes the mix over; and bringing it
@@ -629,12 +660,11 @@ public final class PlaybackController {
               let next = queue.nextForAutoAdvance, canMix(to: next),
               let decoder = try? Self.makeDecoder(for: next) else { return }
         var incomingStart: TimeInterval = 0
-        var ratio: Double? = bpmRatio(for: next)
+        var ratio: Double? = matchRate(for: next)
         if beatmatchEnabled, let current = queue.current,
            let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
             let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid, at: currentTime, crossfade: 30)
             incomingStart = plan.incomingStart
-            ratio = plan.tempoRatio
         }
         if cueAtFirstKick, let firstKick = next.firstKick, firstKick > incomingStart { incomingStart = firstKick }
         let startedAt = Self.seekBeforePlaying(decoder, to: ratio == nil ? nil : incomingStart)
@@ -706,15 +736,17 @@ public final class PlaybackController {
         guard let decoder = try? Self.makeDecoder(for: next) else { return }
 
         var incomingStart: TimeInterval = 0
-        var ratio: Double? = bpmRatio(for: next)
+        var ratio: Double? = matchRate(for: next)
         if let outgoingGrid, let incomingGrid {
             let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid,
                                        at: currentTime, crossfade: length)
             incomingStart = plan.incomingStart
-            ratio = plan.tempoRatio
         }
         // The incoming song enters on its first kick, not in an intro that has none.
         if cueAtFirstKick, let firstKick = next.firstKick, firstKick > incomingStart { incomingStart = firstKick }
+        NSLog("Groovelight: mix into %@ - beatmatch %@, rate %.4f, from %.1f BPM to %.1f BPM, starts at %.2f s",
+              next.title, beatmatchEnabled ? "on" : "off", ratio ?? 1,
+              queue.current?.bpm ?? 0, next.bpm ?? 0, incomingStart)
         let startedAt = Self.seekBeforePlaying(decoder, to: ratio == nil ? nil : incomingStart)
         beginCrossfade(next: next, outgoing: outgoing, incoming: incoming, decoder: decoder,
                        length: length, incomingStart: startedAt ?? 0,
@@ -755,7 +787,7 @@ public final class PlaybackController {
         beginCrossfade(next: next, outgoing: deck, incoming: decks[1 - activeIndex], decoder: decoder,
                        length: length, incomingStart: startedAt ?? 0,
                        usePhase: plan != nil && startedAt != nil,
-                       tempoRatio: plan?.tempoRatio ?? bpmRatio(for: next))
+                       tempoRatio: matchRate(for: next))
     }
 
     /// Runs the overlap: starts the incoming deck, hands the queue over, then moves volumes and bass
@@ -778,7 +810,14 @@ public final class PlaybackController {
             outgoing.setFadeFilters(lowPass: start.outgoingLowPass, highPass: nil)
             incoming.setFadeFilters(lowPass: nil, highPass: start.incomingHighPass)
         }
-        if let tempoRatio { incoming.setRate(rate * Float(tempoRatio)) }
+        matchedTempo = tempoRatio != nil
+        // The outgoing song holds whatever speed it has while the two are mixed; the incoming one is brought in
+        // on the pitch fader, so its speed and pitch sit on the song playing.
+        matchGlide?.cancel()
+        if let tempoRatio { incoming.setMatchRate(Float(tempoRatio)) }
+        NSLog("Groovelight: decks - outgoing at %.2f BPM (fader %.4f), incoming at %.2f BPM (fader %.4f), overlap %.1f s",
+              (queue.current?.bpm ?? 0) * Double(outgoing.effectiveRate), outgoing.matchRate,
+              (next.bpm ?? 0) * Double(incoming.effectiveRate), incoming.matchRate, length)
         do {
             try incoming.player.play(decoder)
         } catch {
@@ -859,8 +898,32 @@ public final class PlaybackController {
         // The crossfader rests on the deck that plays now, and the other deck is silent.
         crossfader = activeIndex == 0 ? 0 : 1
         applyVolumes()
-        // The beat-matched pitch only lasts for the fade.
         deck.setRate(bitPerfect ? 1 : rate)
+        // The song that came in eases back from the matched speed to its own tempo, as a DJ eases the pitch
+        // fader back, instead of jumping.
+        if matchedTempo, !bitPerfect, abs(deck.matchRate - 1) > 0.0005 {
+            startMatchGlide(on: deck, from: deck.matchRate)
+        } else {
+            deck.setMatchRate(nil)
+            NSLog("Groovelight: mix ended, %@ at its own tempo", queue.current?.title ?? "")
+        }
+    }
+
+    /// Eases a deck's pitch fader from `start` back to 1 over the glide time, so the song that came in
+    /// returns to its own tempo the way a DJ eases the fader back.
+    private func startMatchGlide(on deck: Deck, from start: Float) {
+        matchGlide?.cancel()
+        NSLog("Groovelight: %@ eases back from rate %.4f to its own tempo", queue.current?.title ?? "", start)
+        matchGlide = Task {
+            let steps = max(1, Int(Self.matchGlideSeconds / 0.05))
+            for step in 1...steps {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+                let progress = Float(step) / Float(steps)
+                deck.setMatchRate(start + (1 - start) * progress)
+            }
+            deck.setMatchRate(nil)
+        }
     }
 
     // MARK: - Bit-perfect output
@@ -1045,6 +1108,9 @@ final class Deck: @unchecked Sendable {
     let player = AudioPlayer()
     let equalizer = EqualizerNode()
     let timePitch = AVAudioUnitTimePitch()
+    /// The DJ pitch fader: speed and pitch move together, the way a turntable's does. Used to match the next
+    /// song's tempo to the one playing, where a DJ would not use key lock.
+    let varispeed = AVAudioUnitVarispeed()
     /// Volume normalization: an EQ without bands, used for its global gain.
     let gainNode = AVAudioUnitEQ(numberOfBands: 0)
     /// Two filters for the beat-matched bass swap: band 0 low-passes the outgoing deck, band 1
@@ -1058,12 +1124,13 @@ final class Deck: @unchecked Sendable {
     init(index: Int, analyzer: SpectrumAnalyzer) {
         self.index = index
         timePitch.bypass = true
+        varispeed.bypass = true
         gainNode.bypass = true
         fadeEQ.bands[0].filterType = .lowPass
         fadeEQ.bands[1].filterType = .highPass
         fadeEQ.bands[0].bypass = true
         fadeEQ.bands[1].bypass = true
-        Self.installProcessing(on: player, chain: [timePitch, gainNode, fadeEQ, equalizer.node], analyzer: analyzer,
+        Self.installProcessing(on: player, chain: [timePitch, varispeed, gainNode, fadeEQ, equalizer.node], analyzer: analyzer,
                                gate: tapGate, level: levelTap)
     }
 
@@ -1072,6 +1139,22 @@ final class Deck: @unchecked Sendable {
         // Not processing at normal speed keeps the sound untouched.
         timePitch.bypass = rate == 1
     }
+
+    /// The DJ pitch fader: plays the song at another speed with its pitch moving with it (nil: off).
+    func setMatchRate(_ rate: Float?) {
+        guard let rate, rate > 0, abs(rate - 1) > 0.0005 else {
+            varispeed.rate = 1
+            varispeed.bypass = true
+            return
+        }
+        varispeed.rate = rate
+        varispeed.bypass = false
+    }
+
+    /// The speed the deck is really running at: the chosen playback speed times the pitch fader.
+    var effectiveRate: Float { (timePitch.bypass ? 1 : timePitch.rate) * (varispeed.bypass ? 1 : varispeed.rate) }
+    /// Where the pitch fader stands (1: off).
+    var matchRate: Float { varispeed.bypass ? 1 : varispeed.rate }
 
     /// Filters used during a beat-matched fade; nil disables that band.
     func setFadeFilters(lowPass: Double?, highPass: Double?) {

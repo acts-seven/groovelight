@@ -2,6 +2,12 @@ import LibraryKit
 import PlayerCore
 import SwiftUI
 
+/// A tempo as a DJ reads it: 126.02 when the measurement has decimals, 126 when it does not.
+func dashboardTempoText(_ bpm: Double) -> String {
+    let rounded = bpm.rounded()
+    return abs(bpm - rounded) < 0.005 ? String(Int(rounded)) : String(format: "%.2f", bpm)
+}
+
 /// Everything about playing music on one screen: both decks and the crossfader, the song and the volume,
 /// Auto Mix and the queue, the beat tools, the output and the library.
 struct DashboardView: View {
@@ -102,7 +108,7 @@ struct DashboardNowPlayingCard: View {
         guard let item else { return "Nothing is playing." }
         var parts: [String] = []
         if let bpm = item.bpm, bpm > 0 {
-            parts.append("\(Int(bpm.rounded())) BPM")
+            parts.append("\(dashboardTempoText(bpm)) BPM")
         } else {
             parts.append("Tempo not measured yet")
         }

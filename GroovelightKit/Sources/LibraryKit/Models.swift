@@ -53,6 +53,9 @@ public struct Track: Codable, Hashable, Sendable, Identifiable, FetchableRecord,
     public var discTotal: Int?
     public var isCompilation: Bool
     public var bpm: Int?
+    /// The tempo as measured, with its decimals (126.02, not 126): the beat grid and the matching need it, a
+    /// rounded one drifts over a song.
+    public var bpmExact: Double? = nil
     /// Beat grid measured from the audio (seconds of the first beat), for phase-aligned beatmatched fades.
     /// A BPM tag has no phase, so these stay nil until the song is measured with Detect BPM.
     public var beatPhase: Double? = nil

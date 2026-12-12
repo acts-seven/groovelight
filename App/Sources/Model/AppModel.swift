@@ -442,7 +442,8 @@ final class AppModel {
                      albumKey: track.albumKey,
                      // ReplayGain tags first, otherwise the measured loudness.
                      trackGain: track.replayGainTrackGain ?? track.loudness.map(LoudnessMeter.gain(forLoudness:)),
-                     albumGain: track.replayGainAlbumGain, bitDepth: track.bitDepth, bpm: track.bpm.map(Double.init),
+                     albumGain: track.replayGainAlbumGain, bitDepth: track.bitDepth,
+                     bpm: track.bpmExact ?? track.bpm.map(Double.init),
                      beatPhase: track.beatPhase, beatsPerBar: track.beatsPerBar, barsPerPhrase: track.barsPerPhrase,
                      firstKick: track.firstKickAt,
                      musicalKey: track.keyTonic.map { MusicalKey(tonic: $0, isMinor: track.keyMinor ?? false) })
@@ -511,6 +512,9 @@ final class AppModel {
         }
         player.isAutomixing = on
         UserDefaults.standard.set(on, forKey: PlaybackPrefs.autoMix)
+        // Auto Mix is "long overlaps, tempo matched, bass swapped": apply the saved mix settings now, not at the
+        // next launch (turning it on from the menu or the bar used to leave beatmatching off).
+        PlaybackPrefs.apply(to: player)
         if on { topUpAutoMixQueue() }
     }
 
@@ -540,8 +544,11 @@ final class AppModel {
             autoMixGenres.append(genre)
             if autoMixGenres.count > 4 { autoMixGenres.removeFirst() }
         }
+        // With Auto Mix the set holds one tempo, so the next song is picked against the tempo the song
+        // playing is really at, not the one written in its tags.
+        let playingAt = (row.bpmExact ?? row.bpm.map(Double.init) ?? current.bpm ?? 0) * player.currentDeckRate
         let currentCandidate = AutoMixCandidate(id: current.id,
-                                                bpm: row.bpm.map(Double.init) ?? current.bpm ?? 0,
+                                                bpm: playingAt,
                                                 key: current.musicalKey, genre: row.genre, year: row.year,
                                                 loudness: row.loudness, artist: row.artist ?? "",
                                                 playCount: row.playCount, lastPlayedAt: row.lastPlayedAt)

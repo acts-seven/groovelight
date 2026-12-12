@@ -200,6 +200,69 @@ struct PlaybackTests {
         player.stop()
     }
 
+    @Test(.timeLimit(.minutes(2))) func aSongComesInOnThePitchFaderAndEasesBackToItsOwnTempo() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-master-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // 120, 124 and 121 BPM: each within the stretch limit of the one before.
+        let tempos = [120.0, 124.0, 121.0]
+        // Long songs, so the automatic end-of-song mix cannot start while this test drives the mixes itself.
+        let items = try Self.tones(90, albums: ["X", "Y", "Z"], in: directory).enumerated().map { index, item in
+            PlayableItem(id: item.id, url: item.url, title: item.title, artist: item.artist, album: item.album,
+                         duration: item.duration, albumKey: item.albumKey, trackGain: item.trackGain,
+                         bpm: tempos[index], beatPhase: 0, beatsPerBar: 4, barsPerPhrase: 8)
+        }
+        let player = PlaybackController()
+        player.volume = 0
+        player.beatmatchEnabled = true
+        player.isAutomixing = true
+        player.crossfadeDuration = 2
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+
+        func mixAndWait() async throws {
+            player.next()
+            for _ in 0..<200 { if player.isMixing { break }; try await Task.sleep(for: .milliseconds(50)) }
+            for _ in 0..<400 { if !player.isMixing { break }; try await Task.sleep(for: .milliseconds(50)) }
+        }
+
+        // The second song comes in at 120/124, so the two are locked while they overlap...
+        try await mixAndWait()
+        #expect(player.queue.current?.id == 1)
+        let matched = player.deckMatchRates[player.currentDeckIndex]
+        #expect(abs(matched - 120.0 / 124.0) < 0.005, "it should come in on the pitch fader, rate was \(matched)")
+
+        // ...and then eases back to its own tempo, rather than jumping there.
+        try await Task.sleep(for: .milliseconds(1500))
+        let easing = player.deckMatchRates[player.currentDeckIndex]
+        #expect(easing > matched && easing < 1, "the fader should be easing back, was \(easing)")
+        try await Task.sleep(for: .seconds(12))
+        #expect(abs(player.deckMatchRates[player.currentDeckIndex] - 1) < 0.001, "it should be back at its own tempo")
+        player.stop()
+    }
+
+    @Test(.timeLimit(.minutes(2))) func aSongTooFarAwayIsNotStretched() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-far-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // 120 then 150 BPM: a quarter faster, far outside the 8 percent the app will stretch.
+        let items = try Self.tones(12, albums: ["X", "Y"], in: directory).enumerated().map { index, item in
+            PlayableItem(id: item.id, url: item.url, title: item.title, artist: item.artist, album: item.album,
+                         duration: item.duration, albumKey: item.albumKey, trackGain: item.trackGain,
+                         bpm: index == 0 ? 120 : 150, beatPhase: 0, beatsPerBar: 4, barsPerPhrase: 8)
+        }
+        let player = PlaybackController()
+        player.volume = 0
+        player.beatmatchEnabled = true
+        player.isAutomixing = true
+        player.crossfadeDuration = 2
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        player.next()
+        for _ in 0..<200 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.queue.current?.id == 1)
+        #expect(abs(player.deckMatchRates[player.currentDeckIndex] - 1) < 0.001, "a song that cannot be matched plays at its own speed")
+        player.stop()
+    }
+
     @Test(.timeLimit(.minutes(1))) func clearUpNextKeepsTheSongPlaying() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-clear-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

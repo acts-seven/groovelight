@@ -297,6 +297,14 @@ public final class LibraryDatabase: Sendable {
                 t.add(column: "firstKickAt", .double)
             }
         }
+        migrator.registerMigration("v23-exactTempo") { db in
+            // The tempo as measured, with its decimals. Songs measured before it are measured again, so their
+            // grids stop drifting.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "bpmExact", .double)
+            }
+            try db.execute(sql: "UPDATE track SET tempoAnalysisVersion = 1 WHERE tempoCheckedAt IS NOT NULL AND bpmExact IS NULL")
+        }
         migrator.registerMigration("v21-firstKickCue") { db in
             // Songs measured before the cue point existed are measured again, so they start on their first kick too.
             try db.execute(sql: "UPDATE track SET tempoAnalysisVersion = 1 WHERE tempoCheckedAt IS NOT NULL AND firstKickAt IS NULL")

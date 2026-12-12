@@ -91,18 +91,22 @@ struct DashboardLibraryCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
+                        Text("Analysis")
+                            .font(.subheadline.weight(.medium))
                         if isMeasuring { ProgressView().controlSize(.small) }
+                        Spacer()
                         Text("\(measured.formatted()) / \(total.formatted()) measured"
                              + (failed > 0 ? " · \(failed.formatted()) unreadable" : ""))
                             .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
-                    .help("Songs whose tempo, beat grid and key have been measured, out of the whole library."
-                          + (failed > 0 ? " Unreadable songs could not be opened: they are tried again in a week." : ""))
-                    if isMeasuring {
-                        ProgressView(value: Double(measured), total: Double(max(total, 1)))
-                            .controlSize(.small)
-                    }
+                    ProgressView(value: Double(measured), total: Double(max(total, 1)))
+                        .controlSize(.small)
+                        .accessibilityLabel("Analysis progress")
+                        .accessibilityValue("\(measured) of \(total) songs measured")
                 }
+                .help("Songs whose tempo, beat grid and key have been measured, out of the whole library."
+                      + (failed > 0 ? " Unreadable songs could not be opened: they are tried again in a week." : ""))
                 HStack(spacing: 10) {
                     Button("Equalizer", systemImage: "slider.vertical.3") { openWindow(id: WindowID.equalizer) }
                     Button("Visualizer", systemImage: "waveform") { openWindow.visualizer() }

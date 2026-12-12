@@ -103,22 +103,24 @@ struct PlaybackSettings: View {
                         Toggle("Swap bass during the fade", isOn: $bassSwap)
                             .disabled(autoMix)
                         let tempo = model.tempo
-                        LabeledContent("Songs without BPM") {
+                        VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
+                                Text("Analysis")
+                                Spacer()
                                 if tempo?.isRunning == true, (tempo?.measured ?? 0) < (tempo?.total ?? 0) {
                                     ProgressView().controlSize(.small)
                                 }
-                                Text("\(tempo?.measured ?? 0) of \(tempo?.total ?? 0) detected")
+                                Text("\(tempo?.measured ?? 0) of \(tempo?.total ?? 0) measured"
+                                     + ((tempo?.failed ?? 0) > 0 ? " · \(tempo?.failed ?? 0) unreadable" : ""))
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
-                                if (tempo?.failed ?? 0) > 0 {
-                                    Text("\(tempo?.failed ?? 0) unreadable")
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
-                                        .help("Songs whose file could not be read (empty or damaged). They are left out of the pass and tried again in a week.")
-                                }
                             }
+                            ProgressView(value: Double(tempo?.measured ?? 0), total: Double(max(tempo?.total ?? 1, 1)))
+                                .controlSize(.small)
+                                .accessibilityLabel("Analysis progress")
+                                .accessibilityValue("\(tempo?.measured ?? 0) of \(tempo?.total ?? 0) songs measured")
                         }
+                        .help("Songs whose tempo, beat grid and key have been measured. Unreadable songs could not be opened: they are tried again in a week.")
                         Button("Re-measure Library for Beatmatching") { confirmingReanalysis = true }
                             .help("Measures beat phase and key for songs that already have a BPM tag. Runs in the background, pausing while music plays.")
                             .alert("Re-measure Library?", isPresented: $confirmingReanalysis) {

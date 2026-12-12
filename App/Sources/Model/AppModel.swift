@@ -512,10 +512,16 @@ final class AppModel {
         }
         player.isAutomixing = on
         UserDefaults.standard.set(on, forKey: PlaybackPrefs.autoMix)
-        // Auto Mix is "long overlaps, tempo matched, bass swapped": apply the saved mix settings now, not at the
-        // next launch (turning it on from the menu or the bar used to leave beatmatching off).
-        PlaybackPrefs.apply(to: player)
-        if on { topUpAutoMixQueue() }
+        if on {
+            // Establish the master tempo from the current song so the set holds one speed.
+            if let current = player.queue.current, let bpm = current.bpm, bpm > 0 {
+                player.setMasterTempo(bpm)
+            }
+            // Auto Mix is "long overlaps, tempo matched, bass swapped": apply the saved mix settings now, not at the
+            // next launch (turning it on from the menu or the bar used to leave beatmatching off).
+            PlaybackPrefs.apply(to: player)
+            topUpAutoMixQueue()
+        }
     }
 
     /// Keeps the queue topped up with songs the auto-DJ picks, while Auto Mix is on.

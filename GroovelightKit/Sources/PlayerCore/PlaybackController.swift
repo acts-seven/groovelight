@@ -217,6 +217,10 @@ public final class PlaybackController {
     public var activeDeckIndex: Int { activeIndex }
     /// The current deck's playback rate (1 at normal speed), to map the waveform to song time.
     public var currentDeckRate: Double { Double(deck.effectiveRate) }
+    /// Set the Auto Mix master tempo from the current song (called when Auto Mix turns on).
+    public func setMasterTempo(_ bpm: Double) {
+        masterTempo = bpm
+    }
     /// Recent loudness of a deck, oldest first, for the mini waveforms.
     public func recentLevels(deck index: Int) -> [Float] { decks[index].levelTap.snapshot().map(\.level) }
 
@@ -231,6 +235,9 @@ public final class PlaybackController {
     @ObservationIgnored private var matchedTempo = false
     /// Eases the pitch fader of the song that came in back to its own tempo.
     @ObservationIgnored private var matchGlide: Task<Void, Never>?
+    /// The tempo the Auto Mix set holds. Songs are matched to it instead of drifting from song to song.
+    /// Set when Auto Mix turns on; updated when a song plays at its own speed (unmatched or unable to match).
+    @ObservationIgnored private var masterTempo: Double?
     /// How long the pitch fader takes to come back after a mix.
     private static let matchGlideSeconds: Double = 12
     /// Whether a beat-matched mix into the next song is running, and how far through it we are (0...1).
@@ -606,9 +613,10 @@ public final class PlaybackController {
     /// Which deck is playing, for tests.
     var currentDeckIndex: Int { activeIndex }
 
-    /// The tempo the song playing is really going at: its own BPM times the speed its deck runs at.
+    /// The tempo the Auto Mix set is really going at: the master tempo, or the current song's effective
+    /// tempo when Auto Mix is off. Matches are made against this so the set holds one speed.
     private var effectiveTempo: Double {
-        (queue.current?.bpm ?? 0) * Double(deck.effectiveRate)
+        masterTempo ?? (queue.current?.bpm ?? 0) * Double(deck.effectiveRate)
     }
 
     /// The speed the next song must play at to sit on the current tempo, or nil when it cannot be matched within
@@ -660,7 +668,7 @@ public final class PlaybackController {
               let next = queue.nextForAutoAdvance, canMix(to: next),
               let decoder = try? Self.makeDecoder(for: next) else { return }
         var incomingStart: TimeInterval = 0
-        var ratio: Double? = matchRate(for: next)
+        let ratio: Double? = matchRate(for: next)
         if beatmatchEnabled, let current = queue.current,
            let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
             let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid, at: currentTime, crossfade: 30)
@@ -736,7 +744,7 @@ public final class PlaybackController {
         guard let decoder = try? Self.makeDecoder(for: next) else { return }
 
         var incomingStart: TimeInterval = 0
-        var ratio: Double? = matchRate(for: next)
+        let ratio: Double? = matchRate(for: next)
         if let outgoingGrid, let incomingGrid {
             let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid,
                                        at: currentTime, crossfade: length)
@@ -899,32 +907,23 @@ public final class PlaybackController {
         crossfader = activeIndex == 0 ? 0 : 1
         applyVolumes()
         deck.setRate(bitPerfect ? 1 : rate)
-        // The song that came in eases back from the matched speed to its own tempo, as a DJ eases the pitch
-        // fader back, instead of jumping.
-        if matchedTempo, !bitPerfect, abs(deck.matchRate - 1) > 0.0005 {
-            startMatchGlide(on: deck, from: deck.matchRate)
+        if matchedTempo, !bitPerfect {
+            // Keep the matched speed: the Auto Mix set holds one tempo, so the song stays at it
+            // instead of easing back to its own tempo.
+            NSLog("Groovelight: mix ended, %@ at %.2f BPM (matched set tempo)", queue.current?.title ?? "", masterTempo ?? queue.current?.bpm ?? 0)
         } else {
             deck.setMatchRate(nil)
+            // The song plays at its own tempo: it becomes the master tempo for the next match.
+            if let bpm = queue.current?.bpm, bpm > 0 {
+                masterTempo = bpm
+            }
             NSLog("Groovelight: mix ended, %@ at its own tempo", queue.current?.title ?? "")
         }
     }
 
     /// Eases a deck's pitch fader from `start` back to 1 over the glide time, so the song that came in
     /// returns to its own tempo the way a DJ eases the fader back.
-    private func startMatchGlide(on deck: Deck, from start: Float) {
-        matchGlide?.cancel()
-        NSLog("Groovelight: %@ eases back from rate %.4f to its own tempo", queue.current?.title ?? "", start)
-        matchGlide = Task {
-            let steps = max(1, Int(Self.matchGlideSeconds / 0.05))
-            for step in 1...steps {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard !Task.isCancelled else { return }
-                let progress = Float(step) / Float(steps)
-                deck.setMatchRate(start + (1 - start) * progress)
-            }
-            deck.setMatchRate(nil)
-        }
-    }
+
 
     // MARK: - Bit-perfect output
 

@@ -200,7 +200,7 @@ struct PlaybackTests {
         player.stop()
     }
 
-    @Test(.timeLimit(.minutes(2))) func aSongComesInOnThePitchFaderAndEasesBackToItsOwnTempo() async throws {
+    @Test(.timeLimit(.minutes(2))) func autoMixHoldsOneTempoAcrossSongs() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-master-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         // 120, 124 and 121 BPM: each within the stretch limit of the one before.
@@ -225,18 +225,19 @@ struct PlaybackTests {
             for _ in 0..<400 { if !player.isMixing { break }; try await Task.sleep(for: .milliseconds(50)) }
         }
 
-        // The second song comes in at 120/124, so the two are locked while they overlap...
+        // The second song comes in at 120/124 and stays at that matched speed.
         try await mixAndWait()
         #expect(player.queue.current?.id == 1)
         let matched = player.deckMatchRates[player.currentDeckIndex]
         #expect(abs(matched - 120.0 / 124.0) < 0.005, "it should come in on the pitch fader, rate was \(matched)")
+        #expect(abs(player.currentDeckRate - 120.0 / 124.0) < 0.005, "the set should stay at 120 BPM")
 
-        // ...and then eases back to its own tempo, rather than jumping there.
-        try await Task.sleep(for: .milliseconds(1500))
-        let easing = player.deckMatchRates[player.currentDeckIndex]
-        #expect(easing > matched && easing < 1, "the fader should be easing back, was \(easing)")
-        try await Task.sleep(for: .seconds(12))
-        #expect(abs(player.deckMatchRates[player.currentDeckIndex] - 1) < 0.001, "it should be back at its own tempo")
+        // The third song comes in matched to the set's tempo (120), not its own 121 BPM.
+        try await mixAndWait()
+        #expect(player.queue.current?.id == 2)
+        let matched2 = player.deckMatchRates[player.currentDeckIndex]
+        #expect(abs(matched2 - 120.0 / 121.0) < 0.005, "it should match the set tempo, rate was \(matched2)")
+        #expect(abs(player.currentDeckRate - 120.0 / 121.0) < 0.005, "the set should still be at 120 BPM")
         player.stop()
     }
 

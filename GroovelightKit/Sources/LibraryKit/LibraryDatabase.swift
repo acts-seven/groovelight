@@ -9,11 +9,16 @@ public final class LibraryDatabase: Sendable {
     /// Opens (or creates) the database at `url`.
     public convenience init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try self.init(writer: DatabasePool(path: url.path, configuration: Self.configuration))
+        var config = Self.configuration
+        // WAL lets the UI read while a scan writes. Readers never block the writer and a crash leaves the
+        // database consistent; only the last transactions can be lost (NORMAL synchronous, set below).
+        config.journalMode = .wal
+        try self.init(writer: DatabasePool(path: url.path, configuration: config))
     }
 
     /// In-memory database, for tests and previews.
     public static func inMemory() throws -> LibraryDatabase {
+        // In memory SQLite has no WAL (the journal mode stays "memory"); the synchronous setting still applies.
         try LibraryDatabase(writer: DatabaseQueue(configuration: configuration))
     }
 
@@ -24,6 +29,9 @@ public final class LibraryDatabase: Sendable {
         // writing: wait for it rather than fail, which at launch would stop the app.
         config.busyMode = .timeout(10)
         config.prepareDatabase { db in
+            // Explicit, also where the journal is not WAL (in-memory databases): under WAL, NORMAL fsyncs only at
+            // checkpoints, so a commit does not wait for the disk while a crash still cannot corrupt the file.
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
             // Used by smart playlist "Quality" rules.
             db.add(function: SmartPlaylistSQL.qualityTierFunction)
         }
@@ -309,6 +317,28 @@ public final class LibraryDatabase: Sendable {
             // Songs measured before the cue point existed are measured again, so they start on their first kick too.
             try db.execute(sql: "UPDATE track SET tempoAnalysisVersion = 1 WHERE tempoCheckedAt IS NOT NULL AND firstKickAt IS NULL")
         }
+        migrator.registerMigration("v24-queryIndexes") { db in
+            // Indexes for the queries every page runs, so they stop sorting and filtering the whole library.
+            // The songs list orders by title ignoring case.
+            try db.execute(sql: "CREATE INDEX track_on_title_nocase ON track (title COLLATE NOCASE)")
+            // Loved Songs filters on it.
+            try db.create(index: "track_on_isLoved", on: Track.databaseTableName, columns: ["isLoved"])
+            // An album's songs in playing order (album pages, queues), instead of sorting its rows.
+            try db.create(index: "track_on_albumKey_discNumber_trackNumber", on: Track.databaseTableName,
+                          columns: ["albumKey", "discNumber", "trackNumber"])
+            // Duplicate detection groups by recording.
+            try db.create(index: "track_on_musicBrainzRecordingId", on: Track.databaseTableName, columns: ["musicBrainzRecordingId"])
+            // A playlist's items in order (its page, and every play of it), the one foreign key with no index.
+            try db.create(index: "playlistItem_on_playlistId_position", on: PlaylistItem.databaseTableName,
+                          columns: ["playlistId", "position"])
+        }
+        migrator.registerMigration("v25-appleMusicPersistentID") { db in
+            // Music.app's persistent id of a song, remembered after an Apple Music export matched it: a later export
+            // still finds the song after its file moved, where path, name and size no longer would.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "appleMusicPersistentID", .text)
+            }
+        }
         return migrator
     }
 
@@ -469,19 +499,72 @@ extension LibraryDatabase {
     }
 
     /// Works out again which songs are listed under which composer (after scans, fixes and overrides).
-    static func refreshComposerGroups(_ db: Database) throws {
+    ///
+    /// With `albumKeys`, only those albums are read and updated, plus the albums sharing an artist with them: an
+    /// artist with music that is not classical keeps all their albums under Artists, so one album's tags can decide
+    /// another's. Nil rebuilds the whole library (migrations).
+    static func refreshComposerGroups(_ db: Database, albumKeys: Set<String>? = nil) throws {
+        var keys = albumKeys
+        if let changed = albumKeys {
+            guard !changed.isEmpty else { return }
+            var expanded = changed
+            // Artist names on the changed albums, as Artists lists them (album artist, else artist).
+            let names = try String.fetchAll(db, sql: """
+                SELECT DISTINCT COALESCE(NULLIF(TRIM(albumArtist), ''), NULLIF(TRIM(artist), ''))
+                FROM track WHERE albumKey IN (\(placeholders(changed.count))) AND COALESCE(NULLIF(TRIM(albumArtist), ''), NULLIF(TRIM(artist), '')) IS NOT NULL
+                """, arguments: StatementArguments(Array(changed)))
+            if !names.isEmpty {
+                expanded.formUnion(try String.fetchAll(db, sql: """
+                    SELECT DISTINCT albumKey FROM track
+                    WHERE COALESCE(NULLIF(TRIM(albumArtist), ''), NULLIF(TRIM(artist), '')) IN (\(placeholders(names.count)))
+                    """, arguments: StatementArguments(names)))
+            }
+            keys = expanded
+        }
+        let filter: String
+        var arguments = StatementArguments()
+        if let keys {
+            filter = "WHERE albumKey IN (\(placeholders(keys.count)))"
+            arguments = StatementArguments(Array(keys))
+        } else {
+            filter = ""
+        }
         let rows = try Row.fetchAll(db, sql: """
-            SELECT id, albumKey, genre, composer, composerGroup, \(artistNameSQL) AS artistName FROM track
-            """)
-        let overrides = Dictionary(try Row.fetchAll(db, sql: "SELECT albumKey, mode FROM albumGrouping").compactMap { row -> (String, ClassicalGrouping.Mode)? in
-            guard let mode = ClassicalGrouping.Mode(rawValue: row["mode"]) else { return nil }
-            return (row["albumKey"], mode)
-        }, uniquingKeysWith: { first, _ in first })
+            SELECT id, albumKey, genre, composer, composerGroup, \(artistNameSQL) AS artistName FROM track \(filter)
+            """, arguments: arguments)
+        let overrides = Dictionary(try Row.fetchAll(db, sql: "SELECT albumKey, mode FROM albumGrouping \(filter)", arguments: arguments)
+            .compactMap { row -> (String, ClassicalGrouping.Mode)? in
+                guard let mode = ClassicalGrouping.Mode(rawValue: row["mode"]) else { return nil }
+                return (row["albumKey"], mode)
+            }, uniquingKeysWith: { first, _ in first })
         let songs = rows.map { row in
             ClassicalGrouping.Song(id: row["id"], albumKey: row["albumKey"], genre: row["genre"], composer: row["composer"],
                                    artistName: row["artistName"])
         }
-        let groups = ClassicalGrouping.groups(for: songs, overrides: overrides)
+        var groups = ClassicalGrouping.groups(for: songs, overrides: overrides)
+        if keys != nil {
+            // Composer spellings are canonical across the whole library ("Vivaldi" joins "Antonio Vivaldi"). An
+            // incremental pass only sees some albums, so the spellings already in the library weigh in too.
+            let existing = try Row.fetchAll(db, sql: """
+                SELECT composerGroup, COUNT(*) AS n FROM track WHERE composerGroup IS NOT NULL GROUP BY composerGroup
+                """)
+            var names: [String] = []
+            var existingNames = Set<String>()
+            for row in existing {
+                let name: String = row["composerGroup"]
+                let count: Int = row["n"]
+                existingNames.insert(name)
+                names += Array(repeating: name, count: min(count, 50))
+            }
+            names += Array(Set(groups.values))
+            let canonical = ClassicalGrouping.canonicalNames(names)
+            // Join an existing spelling, never split away from one: a new name only takes a canonical form the
+            // library already uses.
+            groups = groups.mapValues { name in
+                let mapped = canonical[name] ?? name
+                return mapped == name || existingNames.contains(mapped) ? mapped : name
+            }
+        }
         let update = try db.makeStatement(sql: "UPDATE track SET composerGroup = ? WHERE id = ?")
         for row in rows {
             let id: Int64 = row["id"]
@@ -489,6 +572,11 @@ extension LibraryDatabase {
             let wanted = groups[id]
             if current != wanted { try update.execute(arguments: [wanted, id]) }
         }
+    }
+
+    /// "?, ?, ?" for a list of values bound in order.
+    private static func placeholders(_ count: Int) -> String {
+        Array(repeating: "?", count: count).joined(separator: ", ")
     }
 
     /// The "Compilations" entry for the artist list, or nil when the library has no compilation albums
@@ -530,6 +618,104 @@ extension LibraryDatabase {
 
     public static func allTracks(_ db: Database) throws -> [Track] {
         try Track.order(Column("title").collating(.nocase)).fetchAll(db)
+    }
+
+    /// The columns a grid needs from a song, without the rest of a track row (lyrics, artwork overrides, credits):
+    /// listing a whole library reads far less.
+    public struct TrackListing: Codable, Hashable, Sendable, Identifiable, FetchableRecord {
+        public var id: Int64
+        public var title: String
+        public var artist: String?
+        public var albumArtist: String?
+        public var albumKey: String
+        public var artworkHash: String?
+        public var duration: Double
+        public var dateAdded: Date
+    }
+
+    /// An album's songs as grid rows (the full rows stay available from `tracks(_:albumKey:)`).
+    public static func albumTracksListing(_ db: Database, albumKey: String) throws -> [TrackListing] {
+        try TrackListing.fetchAll(db, sql: """
+            SELECT id, title, artist, albumArtist, albumKey, artworkHash, duration, dateAdded
+            FROM track WHERE albumKey = ?
+            ORDER BY discNumber, trackNumber, title COLLATE NOCASE
+            """, arguments: [albumKey])
+    }
+
+    /// Every song as grid rows, by title (the full rows stay available from `allTracks(_:)`).
+    public static func allTracksListing(_ db: Database) throws -> [TrackListing] {
+        try TrackListing.fetchAll(db, sql: """
+            SELECT id, title, artist, albumArtist, albumKey, artworkHash, duration, dateAdded
+            FROM track ORDER BY title COLLATE NOCASE
+            """)
+    }
+
+    /// A set of songs that are likely the same recording, for a cleanup pass. Read-only.
+    public struct DuplicateGroup: Sendable, Equatable, Identifiable {
+        public enum Reason: Sendable, Equatable {
+            /// The same MusicBrainz recording id: the same recording whatever the tags say.
+            case musicBrainzRecordingId
+            /// The same title, artist and length (to the second).
+            case titleArtistDuration
+        }
+
+        public var reason: Reason
+        public var trackIds: [Int64]
+        public var title: String
+        public var artist: String
+        public var duration: Double
+
+        public var id: String {
+            (reason == .musicBrainzRecordingId ? "mbid:" : "meta:") + trackIds.map(String.init).joined(separator: ",")
+        }
+    }
+
+    /// Songs that look like the same recording, grouped: by MusicBrainz recording id first, then by title, artist
+    /// and length (rounded to the second, as the same song ripped twice rarely has exactly the same duration).
+    public static func duplicateGroups(_ db: Database, limit: Int = 500) throws -> [DuplicateGroup] {
+        var groups: [DuplicateGroup] = []
+        var found = Set<Set<Int64>>()
+
+        // A recording id is certain, so these come first and win over a looser title match.
+        let byRecording = try Row.fetchAll(db, sql: """
+            SELECT GROUP_CONCAT(id) AS ids, MIN(title) AS title, COALESCE(MIN(artist), '') AS artist, AVG(duration) AS duration
+            FROM track
+            WHERE musicBrainzRecordingId IS NOT NULL AND TRIM(musicBrainzRecordingId) != ''
+            GROUP BY musicBrainzRecordingId
+            HAVING COUNT(*) > 1
+            ORDER BY COUNT(*) DESC, MIN(title) COLLATE NOCASE
+            LIMIT ?
+            """, arguments: [limit])
+        for row in byRecording {
+            let ids = trackIds(row["ids"])
+            guard ids.count > 1, found.insert(Set(ids)).inserted else { continue }
+            groups.append(DuplicateGroup(reason: .musicBrainzRecordingId, trackIds: ids, title: row["title"],
+                                         artist: row["artist"], duration: row["duration"]))
+        }
+
+        let byTags = try Row.fetchAll(db, sql: """
+            SELECT GROUP_CONCAT(id) AS ids, COUNT(*) AS n,
+                   MIN(title) AS title, COALESCE(MIN(artist), '') AS artist, AVG(duration) AS duration
+            FROM track
+            GROUP BY lower(trim(title)), lower(trim(COALESCE(artist, ''))), CAST(ROUND(duration) AS INTEGER)
+            HAVING COUNT(*) > 1
+            ORDER BY n DESC, MIN(title) COLLATE NOCASE, MIN(artist) COLLATE NOCASE
+            LIMIT ?
+            """, arguments: [limit])
+        for row in byTags {
+            let ids = trackIds(row["ids"])
+            let set = Set(ids)
+            guard ids.count > 1, !found.contains(where: { $0.isSuperset(of: set) }) else { continue }
+            found.insert(set)
+            groups.append(DuplicateGroup(reason: .titleArtistDuration, trackIds: ids, title: row["title"],
+                                         artist: row["artist"], duration: row["duration"]))
+        }
+        return groups
+    }
+
+    /// "1,2,3" from `GROUP_CONCAT` to sorted ids.
+    private static func trackIds(_ joined: String?) -> [Int64] {
+        (joined ?? "").split(separator: ",").compactMap { Int64($0) }.sorted()
     }
 
     /// The key of a random album (nil for an empty library): what "Play Something" starts.
@@ -683,14 +869,19 @@ extension LibraryDatabase {
     /// (used when the fix is not written to the file); otherwise existing overrides of those fields are cleared.
     public func applyMetadata(_ changes: [Int64: TrackMetadata], asOverrides: Bool) throws {
         try writer.write { db in
+            var albumKeys = Set<String>()
             for (id, metadata) in changes {
                 guard var track = try Track.fetchOne(db, key: id) else { continue }
+                let oldAlbumKey = track.albumKey
                 track.apply(metadata)
                 track.overrides = asOverrides ? (track.overrides ?? TrackMetadata()).merging(metadata) : nil
                 try track.update(db)
+                // The album it was in and the one it is in now (a new genre or composer can move it between
+                // Artists and Composers).
+                albumKeys.insert(oldAlbumKey)
+                albumKeys.insert(track.albumKey)
             }
-            // A new genre or composer can move an album between Artists and Composers.
-            if !changes.isEmpty { try Self.refreshComposerGroups(db) }
+            if !albumKeys.isEmpty { try Self.refreshComposerGroups(db, albumKeys: albumKeys) }
         }
     }
 
@@ -702,7 +893,7 @@ extension LibraryDatabase {
             } else {
                 try db.execute(sql: "DELETE FROM albumGrouping WHERE albumKey = ?", arguments: [albumKey])
             }
-            try Self.refreshComposerGroups(db)
+            try Self.refreshComposerGroups(db, albumKeys: [albumKey])
         }
     }
 
@@ -725,6 +916,18 @@ extension LibraryDatabase {
             for (trackId, info) in files {
                 try db.execute(sql: "UPDATE track SET fileSize = ?, modifiedAt = ? WHERE id = ?",
                                arguments: [info.fileSize, info.modifiedAt, trackId])
+            }
+        }
+    }
+
+    /// Remembers Music.app's persistent id of songs matched from an Apple Music export, so a later export
+    /// still finds them after their files moved (see `TrackMatcher`).
+    public func setAppleMusicPersistentIDs(_ ids: [Int64: String]) throws {
+        guard !ids.isEmpty else { return }
+        try writer.write { db in
+            let update = try db.makeStatement(sql: "UPDATE track SET appleMusicPersistentID = ? WHERE id = ?")
+            for (trackId, persistentID) in ids.sorted(by: { $0.key < $1.key }) {
+                try update.execute(arguments: [persistentID, trackId])
             }
         }
     }

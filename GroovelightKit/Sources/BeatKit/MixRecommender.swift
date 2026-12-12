@@ -11,10 +11,11 @@ public enum MixRecommender {
         let error = abs(log(adjusted / currentBPM))
         let limit = log(1 + maxStretch)
         guard error <= limit else { return nil }
-        // A track with no detected key is still mixable, but ranks below one we know fits.
+        // A track with no detected key is still mixable: it only costs a little, because an unknown key
+        // may well fit. A known key that clashes is the worst case, and must rank below the unknown one.
         let keyPenalty: Double
         if let currentKey {
-            keyPenalty = candidateKey.map { Double(currentKey.distance(to: $0)) } ?? 1.5
+            keyPenalty = candidateKey.map { Double(currentKey.distance(to: $0)) } ?? 0.3
         } else {
             keyPenalty = 0
         }

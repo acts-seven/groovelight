@@ -3,6 +3,25 @@ import LibraryKit
 import PlayerCore
 import SwiftUI
 
+/// How large the floating player bar is. Automatic follows the window width (the bar drops controls as it narrows);
+/// the other choices force one of the three layouts.
+enum PlayerBarDensity: String, CaseIterable, Identifiable, Codable {
+    case automatic, compact, medium, full
+
+    static let key = "playerBar.density"
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .compact: "Compact"
+        case .medium: "Medium"
+        case .full: "Full"
+        }
+    }
+}
+
 /// Apple Music style floating player: a Liquid Glass capsule above the bottom of the content.
 ///
 /// Three columns: transport (leading), now playing (centered), tools (trailing). The side columns share the leftover
@@ -14,6 +33,7 @@ import SwiftUI
 /// and AppKit aborted after endless constraint update passes.
 struct FloatingPlayerBar: View {
     @Environment(AppModel.self) private var model
+    @AppStorage(PlayerBarDensity.key) private var densityPreference: PlayerBarDensity = .automatic
     @State private var isHovering = false
 
     enum Density { case full, medium, compact }
@@ -24,19 +44,40 @@ struct FloatingPlayerBar: View {
 
     var body: some View {
         GeometryReader { geometry in
-            ViewThatFits(in: .horizontal) {
-                row(.full)
-                row(.medium)
-                row(.compact)
+            Group {
+                switch densityPreference {
+                case .automatic:
+                    ViewThatFits(in: .horizontal) {
+                        row(.full)
+                        row(.medium)
+                        row(.compact)
+                    }
+                case .compact: row(.compact)
+                case .medium: row(.medium)
+                case .full: row(.full)
+                }
             }
             // Grows with the window up to a comfortable width, then stays centered (a maximized window would stretch it).
             .frame(width: min(max(geometry.size.width - 32, 0), Self.maxWidth), height: 64)
             .clipped()
             .playerBarBackground()
             .contextMenu {
-                Button("Mix to Next Now") { model.player.mixNextNow() }
+                Button("Mix to Next Now" + model.shortcuts.hint(.mixNow)) { model.player.mixNextNow() }
                 Button(model.player.isAutomixing ? "Stop Auto Mix" : "Start Auto Mix") {
                     model.setAutoMix(!model.player.isAutomixing)
+                }
+                Menu("Player Bar Size") {
+                    ForEach(PlayerBarDensity.allCases) { size in
+                        Button {
+                            densityPreference = size
+                        } label: {
+                            if size == densityPreference {
+                                Label(size.title, systemImage: "checkmark")
+                            } else {
+                                Text(size.title)
+                            }
+                        }
+                    }
                 }
                 Divider()
                 Button("Edit Beat Grid…") {

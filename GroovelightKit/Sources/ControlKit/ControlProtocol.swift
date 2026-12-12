@@ -2,6 +2,12 @@ import Foundation
 
 /// The command line tool (and AI connectors built on it) controls the running app: requests and replies travel as JSON
 /// in Mach messages, on a port named after the app's App Group, the only names a sandboxed app may publish.
+///
+/// Identifiers: the app and everything new that belongs to it use `dev.actsseven.numusic` (the App Group adds the team
+/// prefix: `MHW58UT524.dev.actsseven.numusic`). A few names still carry the app's first identifier,
+/// `dev.irwingbraga.groovelight`, and are kept on purpose (see docs/IDENTIFIERS.md): the keychain services (renaming
+/// them would orphan saved Last.fm, device and NAS keys), the exported UTIs and document types (old files must keep
+/// opening), and the backup launch agent (the system and the user's login items know it by that name).
 public enum ControlPort {
     public static let appGroup = "MHW58UT524.dev.actsseven.numusic"
     public static let appBundleIdentifier = "dev.actsseven.numusic"
@@ -56,6 +62,16 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     /// What a job did since the last poll, and its result when it is done.
     case poll(job: String)
     case cancel(job: String)
+    /// Quits the app.
+    case quit
+    /// Brings the library window forward, opening one when it was closed.
+    case showWindow
+    /// Hides the library window.
+    case hideWindow
+    /// A playlist's songs, in order (Loved Songs included), to export them.
+    case playlistSongs(playlist: String)
+    /// Library folder sync and wireless sync status.
+    case syncStatus
 }
 
 public struct ImportOptions: Codable, Hashable, Sendable {

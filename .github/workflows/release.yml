@@ -139,7 +139,8 @@ jobs:
           printf %s "$SPARKLE_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle.key"
           mkdir -p build/appcast
           cp "$DMG" build/appcast/
-          "$SPARKLE/generate_appcast" --ed-key-file "$RUNNER_TEMP/sparkle.key" \
+          # No deltas: only the full DMG is published, so a delta file would never reach the release.
+          "$SPARKLE/generate_appcast" --maximum-deltas 0 --ed-key-file "$RUNNER_TEMP/sparkle.key" \
             --download-url-prefix "https://github.com/${{ github.repository }}/releases/download/v$VERSION/" \
             --full-release-notes-url "https://github.com/${{ github.repository }}/releases/tag/v$VERSION" \
             --link "https://github.com/${{ github.repository }}" \
@@ -151,7 +152,7 @@ jobs:
         # Groovelight-<version>.mcpb: installs Groovelight's MCP server (the app's `groovelight mcp`) in Claude Desktop.
         id: mcpb
         run: |
-          scripts/make-mcpb.sh build/Release/Build/Products/Release/Groovelight.app build/extension
+          scripts/make-mcpb.sh build/Release/Build/Products/Release/nu-music.app build/extension
           echo "file=build/extension/Groovelight-${{ steps.dmg.outputs.version }}.mcpb" >> "$GITHUB_OUTPUT"
 
       - name: Keep the DMG

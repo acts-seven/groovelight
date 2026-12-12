@@ -180,4 +180,40 @@ struct MixPlannerPhraseTests {
         #expect(grid.barIndex(at: 20) == 9)
         #expect(grid.bars(from: 20, to: 16) == 6)
     }
+
+    // MARK: - Stretch and pitch mode
+
+    @Test func stretchDefaultsToSixPercentWithAWideOption() {
+        #expect(MixPlanner.maxStretch == 0.06)
+        #expect(MixPlanner.wideStretch == 0.16)
+        // 128 against 100 wants 1.28: clamped to the default 6%...
+        #expect(abs(MixPlanner.tempoRatio(outgoing: 128, incoming: 100) - 1.06) < 1e-9)
+        // ...or to the wide 16% when the caller opts in.
+        #expect(abs(MixPlanner.tempoRatio(outgoing: 128, incoming: 100,
+                                          maxStretch: MixPlanner.wideStretch) - 1.16) < 1e-9)
+    }
+
+    @Test func pitchModeDefaultsToTurntableAndCanBeKeyLocked() throws {
+        let outgoing = Self.grid()
+        let incoming = BeatGrid(bpm: 126, firstBeat: 0.1)
+        let plain = try #require(MixPlanner.planPhrase(outgoing: outgoing, incoming: incoming,
+                                                      at: 0, duration: 200, phraseBars: 16))
+        #expect(plain.pitchMode == .turntable)
+        #expect(!plain.keyLock)
+
+        let locked = try #require(MixPlanner.planPhrase(outgoing: outgoing, incoming: incoming,
+                                                        at: 0, duration: 200, phraseBars: 16,
+                                                        pitchMode: .keyLock))
+        #expect(locked.pitchMode == .keyLock)
+        #expect(locked.keyLock)
+    }
+
+    @Test func pitchModeAlsoTravelsThroughPlanAndFinalPhrase() {
+        let outgoing = Self.grid()
+        let incoming = BeatGrid(bpm: 126, firstBeat: 0.1)
+        #expect(MixPlanner.plan(outgoing: outgoing, incoming: incoming, at: 10,
+                                crossfade: 20, pitchMode: .keyLock).keyLock)
+        #expect(MixPlanner.planFinalPhrase(outgoing: outgoing, incoming: incoming, at: 170,
+                                           duration: 200, crossfade: 8, pitchMode: .keyLock).keyLock)
+    }
 }

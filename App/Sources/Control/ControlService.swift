@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ControlKit
 import LibraryKit
 import MetadataKit
@@ -98,10 +99,51 @@ final class ControlService {
             case .cancel(let id):
                 jobs[id]?.task?.cancel()
                 return ControlReply(summary: "Cancelling job \(id).")
+            case .quit:
+                // Answer first: the tool waits for the reply before the app goes away.
+                Task { @MainActor in NSApp.terminate(nil) }
+                return ControlReply(summary: "Quitting Groovelight.")
+            case .showWindow: return showMainWindow()
+            case .hideWindow: return hideMainWindow()
+            case .playlistSongs(let playlist): return try playlistSongs(named: playlist)
+            case .syncStatus: return syncStatus()
             }
         } catch {
             return .failure(error.localizedDescription)
         }
+    }
+
+    // MARK: - Windows
+
+    private func showMainWindow() -> ControlReply {
+        NSApp.activate()
+        if let window = mainWindow() {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            return ControlReply(summary: "Showing the library window.")
+        }
+        // Closed: ask the app to reopen it, as clicking the Dock icon does.
+        reopenMainWindow()
+        return ControlReply(summary: "Opening the library window.")
+    }
+
+    private func hideMainWindow() -> ControlReply {
+        guard let window = mainWindow(), window.isVisible else { return ControlReply(summary: "The library window is already hidden.") }
+        window.orderOut(nil)
+        return ControlReply(summary: "Hid the library window.")
+    }
+
+    private func mainWindow() -> NSWindow? {
+        NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }
+    }
+
+    /// Sends the reopen Apple event the Dock icon sends, so SwiftUI makes the closed library window again.
+    private func reopenMainWindow() {
+        let target = NSAppleEventDescriptor(bundleIdentifier: Bundle.main.bundleIdentifier ?? ControlPort.appBundleIdentifier)
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+                                          targetDescriptor: target, returnID: AEReturnID(kAutoGenerateReturnID),
+                                          transactionID: AETransactionID(kAnyTransactionID))
+        try? event.sendEvent(options: [.noReply], timeout: 1)
     }
 
     // MARK: - Jobs
@@ -458,6 +500,39 @@ final class ControlService {
         return ControlReply(summary: summary, data: try JSONValue(encoding: result))
     }
 
+    // MARK: - Sync
+
+    /// What the library folder sync and the wireless sync are doing.
+    private func syncStatus() -> ControlReply {
+        let sync = model.sync!
+        let wireless = model.wireless!
+        var lines = ["Library folders: watching\(sync.networkFolders.isEmpty ? "" : ", \(sync.networkFolders.count) on the network")"]
+        if let note = sync.note { lines.append("Last change: \(note)") }
+        lines += sync.activity.suffix(5).map { "  \($0)" }
+        lines.append("Wireless sync: \(wireless.isEnabled ? "on" : "off")\(wireless.port.map { " (port \($0))" } ?? "")")
+        if wireless.paired.isEmpty {
+            lines.append("  No devices paired.")
+        } else {
+            for device in wireless.paired {
+                let last = device.lastSyncAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "never"
+                lines.append("  \(device.name): last sync \(last)\(device.lastResult.map { " (\($0))" } ?? "")")
+            }
+        }
+        let devices = wireless.paired.map { device -> JSONValue in
+            .object(["id": .string(device.id), "name": .string(device.name),
+                     "last_sync": device.lastSyncAt.map { .string(ISO8601DateFormatter().string(from: $0)) } ?? .null,
+                     "last_result": device.lastResult.map(JSONValue.string) ?? .null])
+        }
+        let data = JSONValue.object([
+            "library": .object(["network_folders": .array(sync.networkFolders.sorted().map(JSONValue.string)),
+                                "activity": .array(sync.activity.suffix(5).map(JSONValue.string))]),
+            "wireless": .object(["enabled": .bool(wireless.isEnabled),
+                                 "port": wireless.port.map { .number(Double($0)) } ?? .null,
+                                 "devices": .array(devices)]),
+        ])
+        return ControlReply(summary: lines.joined(separator: "\n"), data: data)
+    }
+
     // MARK: - Playback
 
     private func play(_ options: PlayOptions) throws -> ControlReply {
@@ -609,6 +684,26 @@ final class ControlService {
         let total = try model.database.writer.read { try LibraryDatabase.tracks($0, playlistId: id).count }
         return ControlReply(summary: "Added \(Self.count(songs.count, "song")) to “\(playlist.name)” (now \(Self.count(total, "song"))).",
                             data: try JSONValue(encoding: PlaylistResult(id: id, name: playlist.name, smart: false, songs: total)))
+    }
+
+    /// A playlist's songs in order, for export (Loved Songs included, like play).
+    private func playlistSongs(named name: String) throws -> ControlReply {
+        let database = model.database
+        let playlists = try database.writer.read { try LibraryDatabase.playlists($0) }
+        let tracks: [Track]
+        let title: String
+        if Self.matches("Loved Songs", name, exact: true), !playlists.contains(where: { Self.matches($0.name, name, exact: true) }) {
+            tracks = try database.writer.read { try LibraryDatabase.lovedTracks($0) }
+            title = "Loved Songs"
+        } else {
+            let playlist = try Self.pick(playlists, named: name, what: "playlist", key: \.name, describe: \.name)
+            guard let id = playlist.id else { throw ControlError("That playlist cannot be exported.") }
+            tracks = try database.writer.read { try LibraryDatabase.tracks($0, playlistId: id) }
+            title = playlist.name
+        }
+        let songs = tracks.map { SongResult($0) }
+        return ControlReply(summary: "\(title): \(Self.count(songs.count, "song")).",
+                            data: try JSONValue(encoding: PlaylistSongsResult(playlist: title, songs: songs)))
     }
 
     /// Songs by id, in the order given; every id must be a song.
@@ -958,6 +1053,11 @@ struct FieldChangeResult: Encodable {
     var field: String
     var from: String?
     var to: String
+}
+
+struct PlaylistSongsResult: Encodable {
+    var playlist: String
+    var songs: [SongResult]
 }
 
 struct PlaylistResult: Encodable {

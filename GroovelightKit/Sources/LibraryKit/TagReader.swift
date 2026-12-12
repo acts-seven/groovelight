@@ -34,6 +34,9 @@ public struct FileTags: Sendable, Equatable {
     public var artwork: Data?
     /// A cue sheet stored in the file (the CUESHEET tag of FLAC, Ogg, APE and WavPack files).
     public var cueSheet: String?
+    /// ID3v2 RVA2 (relative volume adjustment) frames: the per-channel gains and what they adjust
+    /// ("track", "album"), so a normalization edit can be read back and written again.
+    public var rva2Frames: [RVA2Frame] = []
 
     public init() {}
 }
@@ -86,6 +89,8 @@ public enum TagReader {
         let pictures = metadata.attachedPictures
         let front = pictures.first { $0.type == .frontCover } ?? pictures.first
         tags.artwork = front?.imageData
+        // The ID3v2 relative-volume frames, which the metadata API only flattens to one gain.
+        tags.rva2Frames = ID3RVA2.frames(in: url)
         return tags
     }
 

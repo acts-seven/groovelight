@@ -1,5 +1,6 @@
 import CoreFoundation
 import Foundation
+import os
 
 /// Sends requests to the running app.
 public enum ControlClient {
@@ -27,7 +28,7 @@ public enum ControlClient {
     public static func send(_ request: ControlRequest, port: String = ControlPort.name, timeout: TimeInterval = 30) throws -> ControlReply {
         guard let remote = CFMessagePortCreateRemote(nil, port as CFString) else { throw ClientError.notRunning }
         defer { CFMessagePortInvalidate(remote) }
-        let body = try JSONEncoder().encode(Envelope(version: ControlPort.protocolVersion, request: request))
+        let body = try JSONEncoder().encode(Envelope(version: ControlPort.protocolVersion, pid: getpid(), request: request))
         var reply: Unmanaged<CFData>?
         let status = CFMessagePortSendRequest(remote, 0, body as CFData, timeout, timeout, CFRunLoopMode.defaultMode.rawValue, &reply)
         guard status == kCFMessagePortSuccess else { throw ClientError.sendFailed(status) }
@@ -55,11 +56,15 @@ public final class ControlServer {
     public typealias Handler = @MainActor (ControlRequest) -> ControlReply
 
     private let handler: Handler
+    /// Who may send requests (the app's own team, and a Groovelight binary).
+    private let senderValidator: ControlSenderValidator
     private var port: CFMessagePort?
     private var source: CFRunLoopSource?
+    private static let logger = Logger(subsystem: ControlPort.appBundleIdentifier, category: "control")
 
-    public init(handler: @escaping Handler) {
+    public init(handler: @escaping Handler, senderValidator: ControlSenderValidator = .sameTeam) {
         self.handler = handler
+        self.senderValidator = senderValidator
     }
 
     /// Starts listening; false when the name is taken (another copy of the app) or not allowed.
@@ -95,11 +100,17 @@ public final class ControlServer {
         guard envelope.version == ControlPort.protocolVersion else {
             return .failure("This tool speaks version \(envelope.version) of the protocol, the app version \(ControlPort.protocolVersion). Use the tool that comes with the app.")
         }
+        guard senderValidator.allows(pid: envelope.pid) else {
+            Self.logger.warning("Rejected a control request from pid \(envelope.pid ?? 0, privacy: .public): it is not signed by Groovelight's team.")
+            return .failure("This process is not allowed to control Groovelight: it is not signed by the same team.")
+        }
         return handler(envelope.request)
     }
 }
 
 struct Envelope: Codable {
     var version: Int
+    /// The sending process, so the app can check its signature before running the request.
+    var pid: Int32? = nil
     var request: ControlRequest
 }

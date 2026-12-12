@@ -21,7 +21,7 @@ VERSION="${VERSION#v}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 
 DERIVED=build/Release
-APP="$DERIVED/Build/Products/Release/Groovelight.app"
+APP="$DERIVED/Build/Products/Release/nu-music.app"
 STAGING=build/dmg
 DMG="build/Groovelight-$VERSION.dmg"
 
@@ -39,12 +39,14 @@ if [ -n "${DEVELOPER_ID_IDENTITY:-}" ]; then
              CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO)
 fi
 
-xcodebuild -project Groovelight.xcodeproj -scheme Groovelight -configuration Release \
+xcodebuild -project nu-music.xcodeproj -scheme nu-music -configuration Release \
     -derivedDataPath "$DERIVED" -destination "generic/platform=macOS" \
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
     "${SIGNING[@]}" \
     clean build | grep -E "error:|warning: .*deprecated|\*\* BUILD" || true
 [ -d "$APP" ] || { echo "Build failed: $APP not found" >&2; exit 1; }
+# Ad-hoc with the hardened runtime would be killed at launch (see the SIGNING comment above): check, don't assume.
+scripts/check-signing.sh "$APP" --sandboxed
 if [ -n "${DEVELOPER_ID_IDENTITY:-}" ]; then
     # Notarization needs every piece of code signed with the Developer ID, a secure timestamp and the hardened runtime.
     # Xcode re-signs embedded frameworks but not the helpers inside Sparkle (they keep Sparkle's own signature), so
@@ -61,7 +63,7 @@ if [ -n "${DEVELOPER_ID_IDENTITY:-}" ]; then
     fi
     for framework in "$APP"/Contents/Frameworks/*.framework; do sign "$framework"; done
     # The command line tool (no entitlements: it is not sandboxed, it asks the app to do the work).
-    sign --identifier dev.irwingbraga.groovelight.cli "$APP/Contents/Helpers/groovelight"
+    sign --identifier dev.actsseven.numusic.cli "$APP/Contents/Helpers/groovelight"
     sign --preserve-metadata=entitlements,requirements "$APP"
 fi
 codesign --verify --deep --strict "$APP"

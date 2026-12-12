@@ -12,6 +12,45 @@ public enum PlaybackState: Sendable {
     case stopped, playing, paused
 }
 
+/// How the two decks' volumes move across a crossfade.
+public enum CrossfadeCurve: String, CaseIterable, Sendable {
+    /// Equal power (the default): the two gains' squares sum to 1, so the loudness stays even.
+    case equalPower
+    /// Straight line: both gains change at the same rate.
+    case linear
+    /// Fast cut: the outgoing deck drops away quickly and the incoming one comes up fast.
+    case fastCut
+
+    /// Outgoing and incoming gains (0...1) at a crossfader position of 0 (first deck alone) to 1 (second alone).
+    public func gains(at position: Double) -> (outgoing: Float, incoming: Float) {
+        let p = min(max(position, 0), 1)
+        switch self {
+        case .equalPower:
+            return (Float(cos(p * .pi / 2)), Float(sin(p * .pi / 2)))
+        case .linear:
+            return (Float(1 - p), Float(p))
+        case .fastCut:
+            let remaining = (1 - p) * (1 - p)
+            return (Float(remaining), Float(1 - remaining))
+        }
+    }
+}
+
+/// Times the bass swap: a short trade around the middle of a fade, not a slow ramp over the whole of it.
+enum BassSwapTiming {
+    /// The trade's duration in seconds: two beats at 120 BPM by default.
+    static let tradeSeconds: TimeInterval = 1
+
+    /// The bass-swap progress (0...1, for `BassSwap.cutoffs`) at a fade progress, given how long the
+    /// fade lasts. The trade is `trade` seconds centred on the midpoint, so the bass changes hands in
+    /// a beat or two rather than drifting across the mix.
+    static func progress(at fadeProgress: Double, fadeLength: TimeInterval, trade: TimeInterval = tradeSeconds) -> Double {
+        guard fadeLength > 0, trade > 0 else { return fadeProgress < 0.5 ? 0 : 1 }
+        let half = min(trade, fadeLength) / 2 / fadeLength
+        return min(max((fadeProgress - (0.5 - half)) / (2 * half), 0), 1)
+    }
+}
+
 /// What a running crossfade is playing, for the player bar's two waveforms: both songs' beat grids,
 /// where each deck is in its song when the fade began, and how the incoming song is pitched.
 public struct MixDisplay: Sendable, Equatable {
@@ -113,8 +152,21 @@ public final class PlaybackController {
         didSet { refreshEnqueuedNext(force: true) }
     }
 
+    /// The volume curve a crossfade follows (equal power by default, as it always was).
+    public var crossfadeCurve: CrossfadeCurve = .equalPower {
+        didSet { applyVolumes() }
+    }
+
     /// Beat-matched crossfade: the incoming song is pitched to the outgoing song's tempo while it fades in.
     public var beatmatchEnabled = false
+    /// Key lock for beat-matched mixes: the tempo match preserves pitch (time pitch) instead of moving it with the
+    /// speed (varispeed, the turntable way). Off by default, so a mix sounds as it always did.
+    public var keyLockEnabled = false {
+        didSet {
+            guard keyLockEnabled != oldValue else { return }
+            for deck in decks { deck.keyLock = keyLockEnabled }
+        }
+    }
     /// With beatmatch on, swap the low end during the fade instead of crossfading the whole mix equally.
     public var bassSwapEnabled = true
     /// Songs that follow each other on the same album play gaplessly even with crossfade on (live albums, DJ mixes).
@@ -153,7 +205,12 @@ public final class PlaybackController {
     @ObservationIgnored public var onStoppedAfterItem: (() -> Void)?
 
     public var normalization: VolumeNormalization = .off {
-        didSet { deck.setGain(gain(for: queue.current)) }
+        didSet { applyNormalization() }
+    }
+
+    /// Puts the current song's normalization gain on both decks (the other deck may already be fading in).
+    private func applyNormalization() {
+        for deck in decks { deck.setGain(gain(for: queue.current)) }
     }
 
     #if os(macOS)
@@ -231,6 +288,8 @@ public final class PlaybackController {
     private var player: AudioPlayer { deck.player }
     /// The crossfade in progress: the deck fading out and the task moving the volumes.
     @ObservationIgnored private var fade: (outgoing: Deck, task: Task<Void, Never>)?
+    /// The running fade's length in real seconds (for timing the bass trade when the user drives the fader).
+    @ObservationIgnored private var fadeLength: TimeInterval = 0
     /// Whether the running mix brought the incoming song in at a matched speed (so it eases back afterwards).
     @ObservationIgnored private var matchedTempo = false
     /// Eases the pitch fader of the song that came in back to its own tempo.
@@ -599,13 +658,25 @@ public final class PlaybackController {
     /// here, and the ticker re-checks it, so no path can leave the output at a stale level.
     private func applyVolumes() {
         guard !bitPerfect else { return }
-        let position = Float(crossfader)
-        decks[0].player.mainMixerNode.outputVolume = volume * cos(position * .pi / 2)
-        decks[1].player.mainMixerNode.outputVolume = volume * sin(position * .pi / 2)
+        let gains = crossfadeCurve.gains(at: crossfader)
+        decks[0].player.mainMixerNode.outputVolume = volume * gains.outgoing
+        decks[1].player.mainMixerNode.outputVolume = volume * gains.incoming
     }
 
     /// The output level of each deck, for tests and diagnostics.
     var deckOutputVolumes: [Float] { decks.map { $0.player.mainMixerNode.outputVolume } }
+    /// Each deck's normalization gain in dB (0: none), for tests and diagnostics.
+    var deckGains: [Float] {
+        decks.map { deck in deck.gainNode.bypass ? 0 : deck.gainNode.globalGain }
+    }
+    /// Whether each deck's bass-swap filters are engaged (low-pass, high-pass), for tests and diagnostics.
+    var deckFadeFilters: [(lowPass: Bool, highPass: Bool)] {
+        decks.map { deck in (deck.fadeEQ.bands[0].bypass == false, deck.fadeEQ.bands[1].bypass == false) }
+    }
+    /// Each deck's bass-swap filter frequencies (low-pass, high-pass), for tests and diagnostics.
+    var deckFadeFilterFrequencies: [(lowPass: Float, highPass: Float)] {
+        decks.map { deck in (deck.fadeEQ.bands[0].frequency, deck.fadeEQ.bands[1].frequency) }
+    }
     /// The playback speed of each deck, for tests and diagnostics.
     var deckRates: [Float] { decks.map { $0.timePitch.rate } }
     /// Where each deck's pitch fader stands (1: off), for tests and diagnostics.
@@ -630,6 +701,9 @@ public final class PlaybackController {
         return raw
     }
 
+    /// What the tempo match does to the incoming song's pitch: key lock keeps it, otherwise it follows the speed.
+    private var pitchMode: PitchMode { keyLockEnabled ? .keyLock : .turntable }
+
     /// Moves the crossfader by hand. Dragging it away from the playing deck starts the next song so there
     /// is something to blend into; dragging it during an automatic mix takes the mix over; and bringing it
     /// fully onto the incoming deck ends the mix.
@@ -653,8 +727,9 @@ public final class PlaybackController {
         crossfader = clamped
         let fromSide: Double = fade?.outgoing.index == 0 ? 0 : 1
         mixProgress = fromSide == 0 ? clamped : 1 - clamped
-        if beatmatchEnabled, bassSwapEnabled {
-            let cutoffs = BassSwap.cutoffs(progress: mixProgress)
+        if bassSwapEnabled {
+            // The trade is squeezed into a short window around the midpoint, not spread over the whole fade.
+            let cutoffs = BassSwap.cutoffs(progress: BassSwapTiming.progress(at: mixProgress, fadeLength: fadeLength))
             fade?.outgoing.setFadeFilters(lowPass: cutoffs.outgoingLowPass, highPass: nil)
             deck.setFadeFilters(lowPass: nil, highPass: cutoffs.incomingHighPass)
         }
@@ -671,7 +746,8 @@ public final class PlaybackController {
         let ratio: Double? = matchRate(for: next)
         if beatmatchEnabled, let current = queue.current,
            let outgoingGrid = Self.grid(for: current), let incomingGrid = Self.grid(for: next) {
-            let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid, at: currentTime, crossfade: 30)
+            let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid, at: currentTime, crossfade: 30,
+                                       pitchMode: pitchMode)
             incomingStart = plan.incomingStart
         }
         if cueAtFirstKick, let firstKick = next.firstKick, firstKick > incomingStart { incomingStart = firstKick }
@@ -747,7 +823,7 @@ public final class PlaybackController {
         let ratio: Double? = matchRate(for: next)
         if let outgoingGrid, let incomingGrid {
             let plan = MixPlanner.plan(outgoing: outgoingGrid, incoming: incomingGrid,
-                                       at: currentTime, crossfade: length)
+                                       at: currentTime, crossfade: length, pitchMode: pitchMode)
             incomingStart = plan.incomingStart
         }
         // The incoming song enters on its first kick, not in an intro that has none.
@@ -777,9 +853,11 @@ public final class PlaybackController {
             // to the last phrase boundary before the end.
             let bars = MixPlanner.phraseBars(for: outgoingGrid, preferred: mixPhraseBars)
             let candidate = MixPlanner.planPhrase(outgoing: outgoingGrid, incoming: incomingGrid,
-                                                  at: currentTime, duration: duration, phraseBars: bars)
+                                                  at: currentTime, duration: duration, phraseBars: bars,
+                                                  pitchMode: pitchMode)
                 ?? MixPlanner.planFinalPhrase(outgoing: outgoingGrid, incoming: incomingGrid,
-                                              at: currentTime, duration: duration, crossfade: crossfadeDuration)
+                                              at: currentTime, duration: duration, crossfade: crossfadeDuration,
+                                              pitchMode: pitchMode)
             // The tick runs every 250 ms, so accept a boundary we just crossed.
             guard currentTime >= candidate.crossfadeStart - 0.13 else { return }
             plan = candidate
@@ -813,8 +891,9 @@ public final class PlaybackController {
                                  rate: Double(rate))
         incoming.player.mainMixerNode.outputVolume = 0
         incoming.setGain(gain(for: next))
-        if beatmatchEnabled, bassSwapEnabled {
-            let start = BassSwap.cutoffs(progress: 0)
+        fadeLength = length / Double(rate)
+        if bassSwapEnabled {
+            let start = BassSwap.cutoffs(progress: BassSwapTiming.progress(at: 0, fadeLength: fadeLength))
             outgoing.setFadeFilters(lowPass: start.outgoingLowPass, highPass: nil)
             incoming.setFadeFilters(lowPass: nil, highPass: start.incomingHighPass)
         }
@@ -864,20 +943,25 @@ public final class PlaybackController {
         }
         let realLength = length / Double(rate)
         let task = Task { [weak self] in
-            let steps = max(Int(realLength / 0.05), 1)
-            for step in 1...steps {
+            // Progress follows the clock, not the number of sleeps: a busy main actor makes each
+            // 50 ms tick late, and the fade must still last the length that was asked for.
+            let clock = ContinuousClock()
+            let started = clock.now
+            while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(50))
                 guard let self, !Task.isCancelled else { break }
-                // Equal-power curves keep the sum constant through the fade.
-                let progress = Double(step) / Double(steps)
+                let elapsed = clock.now - started
+                let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                let progress = min(seconds / realLength, 1)
                 self.mixProgress = progress
                 self.crossfader = fromSide + (1 - 2 * fromSide) * progress
-                if self.bassSwapEnabled && self.beatmatchEnabled {
-                    let cutoffs = BassSwap.cutoffs(progress: progress)
+                if self.bassSwapEnabled {
+                    let cutoffs = BassSwap.cutoffs(progress: BassSwapTiming.progress(at: progress, fadeLength: realLength))
                     outgoing.setFadeFilters(lowPass: cutoffs.outgoingLowPass, highPass: nil)
                     incoming.setFadeFilters(lowPass: nil, highPass: cutoffs.incomingHighPass)
                 }
                 self.applyVolumes()
+                if progress >= 1 { break }
             }
             self?.finishAutomaticFade()
         }
@@ -898,6 +982,7 @@ public final class PlaybackController {
         isManualMix = false
         mixProgress = 0
         mixDisplay = nil
+        fadeLength = 0
         fade.task.cancel()
         fade.outgoing.player.stop()
         fade.outgoing.levelTap.reset()
@@ -1133,21 +1218,50 @@ final class Deck: @unchecked Sendable {
                                gate: tapGate, level: levelTap)
     }
 
-    func setRate(_ rate: Float) {
-        timePitch.rate = rate
-        // Not processing at normal speed keeps the sound untouched.
-        timePitch.bypass = rate == 1
+    /// The user's playback speed setting (the controller's `rate`).
+    private(set) var baseRate: Float = 1
+    /// The tempo-match ratio (the pitch fader), nil when off.
+    private(set) var matchRateValue: Float?
+    /// Key lock: apply the tempo match to the time pitch node (pitch preserved) instead of varispeed.
+    var keyLock = false {
+        didSet { applyRate() }
     }
 
-    /// The DJ pitch fader: plays the song at another speed with its pitch moving with it (nil: off).
+    func setRate(_ rate: Float) {
+        baseRate = rate
+        applyRate()
+    }
+
+    /// The DJ pitch fader: plays the song at another speed (nil: off).
     func setMatchRate(_ rate: Float?) {
-        guard let rate, rate > 0, abs(rate - 1) > 0.0005 else {
+        matchRateValue = rate
+        applyRate()
+    }
+
+    /// Puts the speed setting and the tempo match on the right nodes, bypassing each one at 1.
+    ///
+    /// Two resamplers run only when the speed setting and the pitch fader are both off 1 with key lock off: the time
+    /// pitch node keeps the pitch while varispeed moves it, so they do different jobs and cannot be merged into one.
+    /// With key lock on the match goes to the time pitch node and varispeed stays bypassed (one resampler).
+    private func applyRate() {
+        let match = matchRateValue.flatMap { $0 > 0 && abs($0 - 1) > 0.0005 ? $0 : nil }
+        if keyLock {
             varispeed.rate = 1
             varispeed.bypass = true
-            return
+            let combined = baseRate * (match ?? 1)
+            timePitch.rate = combined
+            timePitch.bypass = abs(combined - 1) <= 0.0005
+        } else {
+            timePitch.rate = baseRate
+            timePitch.bypass = abs(baseRate - 1) <= 0.0005
+            if let match {
+                varispeed.rate = match
+                varispeed.bypass = false
+            } else {
+                varispeed.rate = 1
+                varispeed.bypass = true
+            }
         }
-        varispeed.rate = rate
-        varispeed.bypass = false
     }
 
     /// The speed the deck is really running at: the chosen playback speed times the pitch fader.

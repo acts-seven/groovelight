@@ -4,17 +4,40 @@ import Foundation
 ///
 /// The onset envelope is spectral flux (a 512-sample FFT every 128 samples at ~11 kHz): rises in the spectrum
 /// mark hits, while held notes and decays do not. Tempo is scored by autocorrelation times the Fourier magnitude
-/// at the exact candidate rate (which rules out the common 1.5x error) with a mild prior around 132 BPM.
-/// Tempo stays octave-ambiguous; MixPlanner resolves the octave between two songs when mixing.
+/// at the exact candidate rate (which rules out the common 1.5x error), then confirmed against the tempo's simple
+/// ratios so a triplet or shuffle peak cannot win over the real beat. The mild prior around 132 BPM fades out
+/// when a candidate is well measured. Tempo stays octave-ambiguous; MixPlanner resolves the octave between two
+/// songs when mixing.
 public enum TempoEstimator {
     public struct Options: Sendable {
         public var minBPM = 60.0
         public var maxBPM = 200.0
+        /// Kept for callers that set it: candidates are now re-scored against `minBPM...maxBPM` instead of
+        /// being folded into this range.
         public var preferredRange = 70.0...180.0
         /// Window and hop in samples of the decimated (~11 kHz) signal.
         public var frameSize = 256
         public var hopSize = 64
         public init() {}
+    }
+
+    /// The tempo ratios re-scored once the strongest lag is known: half, three-quarters, one, four thirds,
+    /// three halves and double time. The thirds are what let a triplet or shuffle peak be left for the beat.
+    static let confirmationRatios = [0.5, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0]
+
+    /// The best confirmable tempo around `measuredTempo`: every ratio is re-scored at its implied lag and the
+    /// strongest one inside `minBPM...maxBPM` wins. `nil` when none is measurable or playable.
+    static func confirmedTempo(measuredTempo: Double, bestLag: Double, minBPM: Double, maxBPM: Double,
+                               maxLag: Int, score: (Int) -> Double) -> (tempo: Double, lag: Double, score: Double)? {
+        var best: (tempo: Double, lag: Double, score: Double)?
+        for factor in confirmationRatios {
+            let tempo = measuredTempo * factor
+            let lag = bestLag / factor
+            guard tempo >= minBPM, tempo <= maxBPM, lag >= 2, lag <= Double(maxLag) else { continue }
+            let value = score(Int(lag.rounded()))
+            if value > (best?.score ?? -Double.infinity) { best = (tempo, lag, value) }
+        }
+        return best
     }
 
     public static func estimate(samples: [Float], sampleRate: Double, options: Options = Options()) -> BeatGrid? {
@@ -103,23 +126,46 @@ public enum TempoEstimator {
         }
 
         func bpm(forLag lag: Double) -> Double { 60 * framesPerSecond / lag }
-        var bestLag = Double(lagMin)
-        var bestScore = -Double.infinity
-        var scores = [Double](repeating: 0, count: maxLag + 1)
+
+        // The evidence at a lag, before the tempo prior: autocorrelation weighted by the exact-rate Fourier
+        // magnitude (which rejects half/double-and-a-half tempo mistakes), reinforced by the second harmonic
+        // and the half lag.
+        func evidence(lag: Int) -> Double {
+            guard lag >= 2, lag <= maxLag else { return 0 }
+            var score = max(0, autocorrelation[lag]) * (0.25 + fourier(lag).squareRoot())
+            if lag * 2 <= maxLag { score += 0.35 * max(0, autocorrelation[lag * 2]) }
+            score += 0.25 * max(0, autocorrelation[max(2, lag / 2)])
+            return score
+        }
+
         // Short audio cannot hold the slowest tempo's lag: never search past what was measured.
         let searchMaxLag = min(lagMax, maxLag)
         guard searchMaxLag > lagMin else { return nil }
+        var scores = [Double](repeating: 0, count: maxLag + 1)
+        var rawScores = [Double](repeating: 0, count: maxLag + 1)
+        var evidencePeak = 0.0
         for lag in lagMin...searchMaxLag {
-            let tempo = bpm(forLag: Double(lag))
-            let strength = max(0, autocorrelation[lag])
-            // A strong exact-rate Fourier component rejects half/double-and-a-half tempo mistakes.
-            var score = strength * (0.25 + fourier(lag).squareRoot())
-            if lag * 2 <= maxLag { score += 0.35 * max(0, autocorrelation[lag * 2]) }
-            let half = max(2, lag / 2)
-            score += 0.25 * max(0, autocorrelation[half])
-            score *= exp(-0.5 * pow(log(tempo / 132) / 0.8, 2)) // gentle prior, not a lock to 132
-            scores[lag] = score
-            if score > bestScore { bestScore = score; bestLag = Double(lag) }
+            rawScores[lag] = evidence(lag: lag)
+            evidencePeak = max(evidencePeak, rawScores[lag])
+        }
+        guard evidencePeak > 0 else { return nil }
+
+        // The 132 BPM prior is a nudge, not a lock: its pull fades as a candidate's own evidence grows, so a
+        // clearly measured tempo is never dragged toward the middle and only ambiguous ones lean musical.
+        func score(lag: Int) -> Double {
+            let raw = (lag >= lagMin && lag <= searchMaxLag) ? rawScores[lag] : evidence(lag: lag)
+            guard raw > 0 else { return 0 }
+            let prior = exp(-0.5 * pow(log(bpm(forLag: Double(lag)) / 132) / 0.8, 2))
+            let normalized = min(1, raw / evidencePeak)
+            return raw * (1 - normalized * (1 - prior))
+        }
+
+        var bestLag = Double(lagMin)
+        var bestScore = -Double.infinity
+        for lag in lagMin...searchMaxLag {
+            let value = score(lag: lag)
+            scores[lag] = value
+            if value > bestScore { bestScore = value; bestLag = Double(lag) }
         }
         guard bestScore > 0 else { return nil }
 
@@ -131,15 +177,15 @@ public enum TempoEstimator {
             if abs(denominator) > 1e-12 { bestLag += 0.5 * (a - c) / denominator }
         }
 
-        // Fold the octave into the preferred range.
-        var lag = bestLag
-        var tempo = bpm(forLag: lag)
-        while tempo < options.preferredRange.lowerBound, tempo * 2 <= options.preferredRange.upperBound {
-            tempo *= 2; lag /= 2
-        }
-        while tempo > options.preferredRange.upperBound, tempo / 2 >= options.preferredRange.lowerBound {
-            tempo /= 2; lag *= 2
-        }
+        // Confirm the octave: the strongest lag can sit on a triplet or shuffle subdivision (four thirds or three
+        // quarters of the beat), which folding by powers of two can never fix. Re-score the tempo's simple ratios
+        // at their implied periods and keep the best one that is playable.
+        guard let confirmed = confirmedTempo(measuredTempo: bpm(forLag: bestLag), bestLag: bestLag,
+                                            minBPM: options.minBPM, maxBPM: options.maxBPM, maxLag: maxLag,
+                                            score: score) else { return nil }
+        let chosenScore = confirmed.score
+        let lag = confirmed.lag
+        let tempo = confirmed.tempo
         guard tempo >= options.minBPM, tempo <= options.maxBPM, lag > 1 else { return nil }
 
         // 3. Beat phase: slide a comb of the tempo's period over the onsets and keep the best fit.
@@ -165,7 +211,7 @@ public enum TempoEstimator {
 
         let sorted = scores[lagMin...searchMaxLag].sorted()
         let median = sorted[sorted.count / 2]
-        let confidence = max(0, min(1, (bestScore - median) / (abs(bestScore) + 1e-9)))
+        let confidence = max(0, min(1, (chosenScore - median) / (abs(chosenScore) + 1e-9)))
         // A hit is strongest when it sits at the centre of the FFT window, so the frame index is early
         // by half a window; put the beat back at the hit's actual time.
         let timestampOffset = Double(size) / (2 * rate)

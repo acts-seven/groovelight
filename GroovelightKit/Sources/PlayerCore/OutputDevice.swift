@@ -48,8 +48,10 @@ public struct OutputDevice: Sendable, Equatable {
         availableSampleRates.contains { $0.contains(rate) || abs($0.lowerBound - rate) < 1 }
     }
 
-    /// Switches the device to `rate`, with the deepest integer stream format it offers at that rate, and waits (up to
-    /// about a second) for it to settle. Returns whether the device now runs at that rate.
+    /// Switches the device to `rate`, with the deepest integer stream format it offers at that rate, and waits for it
+    /// to settle: a Core Audio property listener wakes the wait as soon as the device reports the new rate (usually
+    /// milliseconds), with a bounded timeout so a wedged device cannot block the caller for long.
+    /// Returns whether the device now runs at that rate.
     @discardableResult
     public func switchTo(sampleRate rate: Double) -> Bool {
         if abs(sampleRate - rate) < 1 { selectBestPhysicalFormat(at: rate); return true }
@@ -58,8 +60,28 @@ public struct OutputDevice: Sendable, Equatable {
             var value = Float64(rate)
             _ = Self.setProperty(id, kAudioDevicePropertyNominalSampleRate, &value)
         }
-        for _ in 0..<40 where abs(sampleRate - rate) >= 1 {
-            usleep(25_000)
+        return waitForSampleRate(rate, timeout: 0.75)
+    }
+
+    /// Waits for the device to report `rate`, woken by a nominal-sample-rate property listener instead of polling.
+    /// Bounded to `timeout` (the app calls this from the main actor). Falls back to a short bounded poll when the
+    /// listener cannot be installed.
+    private func waitForSampleRate(_ rate: Double, timeout: TimeInterval) -> Bool {
+        guard abs(sampleRate - rate) >= 1 else { return true }
+        var address = Self.address(kAudioDevicePropertyNominalSampleRate)
+        let settled = DispatchSemaphore(value: 0)
+        let queue = DispatchQueue(label: "com.groovelight.OutputDevice.sampleRate")
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in settled.signal() }
+        guard AudioObjectAddPropertyListenerBlock(id, &address, queue, listener) == noErr else {
+            // No listener: a short bounded poll (200 ms at most), never the old full second.
+            for _ in 0..<10 where abs(sampleRate - rate) >= 1 { usleep(20_000) }
+            return abs(sampleRate - rate) < 1
+        }
+        defer { AudioObjectRemovePropertyListenerBlock(id, &address, queue, listener) }
+        let deadline = DispatchTime.now() + timeout
+        while true {
+            if settled.wait(timeout: deadline) == .timedOut { break }
+            if abs(sampleRate - rate) < 1 { return true }
         }
         return abs(sampleRate - rate) < 1
     }

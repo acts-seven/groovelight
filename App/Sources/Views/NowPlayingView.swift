@@ -98,7 +98,8 @@ struct NowPlayingView: View {
             if (note.object as? NSWindow) === window { isFullScreen = false }
         }
         .ignoresSafeArea()
-        .environment(\.colorScheme, .dark)
+        // The app's appearance (AppTheme) reaches this view like every other: no forced dark scheme. The cover's
+        // backdrop is dark artwork either way, so its white text stays readable.
         // Song details for the quality line and the artist / album links (lyrics load in `CurrentLyrics`).
         .task(id: player.current?.id) { track = await model.currentTrack() }
     }

@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.9.18"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "0.9.19"
+    CURRENT_PROJECT_VERSION: "19"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
   GroovelightKit:
@@ -25,7 +25,9 @@ targets:
     type: application
     platform: macOS
     # A shared scheme, so `xcodebuild -scheme Groovelight` works on a freshly generated project.
-    scheme: {}
+    scheme:
+      testTargets:
+        - nu-musicTests
     sources:
       - App/Sources
       - path: App/Resources
@@ -123,7 +125,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.actsseven.numusic
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
-        ENABLE_HARDENED_RUNTIME: YES
+        # Ad-hoc signing has no team, so the hardened runtime would make macOS refuse to load
+        # frameworks signed by other teams (Sparkle, the codec frameworks) and the app would be killed
+        # at launch. scripts/release-signed.sh turns it on together with a Developer ID identity.
+        ENABLE_HARDENED_RUNTIME: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: Groovelight
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         GENERATE_INFOPLIST_FILE: NO
@@ -232,3 +237,19 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         ENABLE_HARDENED_RUNTIME: YES
         SKIP_INSTALL: YES
+
+  # Logic tests for the app's support code (themes and their persistence). They compile the support files they
+  # test directly, so they need no running app.
+  nu-musicTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - App/Tests
+      - App/Sources/Support/Theme.swift
+      - App/Sources/Support/AppTheme.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.actsseven.numusic.tests
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"

@@ -72,6 +72,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    /// The shortcut each action starts with. Every one must be unique, and none may take a macOS menu shortcut:
+    /// `ShortcutDefaultsTests` checks the table.
     var defaultShortcut: KeyboardShortcut? {
         switch self {
         case .playPause: KeyboardShortcut("p", modifiers: [.command, .option])

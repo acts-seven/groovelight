@@ -133,9 +133,11 @@ struct MixRecommenderTests {
         let unknownKey = MixRecommender.score(currentBPM: 128, currentKey: a,
                                               candidateBPM: 127, candidateKey: nil)
         #expect(octave != nil)
-        #expect(sameKey! < badKey!)
         #expect(sameKey! < unknownKey!)
+        // An unknown key is only a small penalty; a known key that clashes is the worst it gets.
         #expect(unknownKey! < badKey!)
+        #expect(unknownKey! - sameKey! < 0.1)
+        #expect(badKey! - unknownKey! > 0.3)
     }
 }
 
@@ -172,10 +174,16 @@ struct KeyDetectorTests {
         #expect(MusicalKey(tonic: 9, isMinor: true).camelot == "8A")   // A minor
         #expect(MusicalKey(tonic: 0, isMinor: false).camelot == "8B")  // C major
         #expect(MusicalKey(tonic: 11, isMinor: false).camelot == "1B") // B major
-        let a = MusicalKey(tonic: 9, isMinor: true)
-        #expect(a.distance(to: MusicalKey(tonic: 0, isMinor: false)) == 0) // relative
-        #expect(a.distance(to: MusicalKey(tonic: 4, isMinor: true)) == 1)  // E minor, one step
-        #expect(a.distance(to: MusicalKey(tonic: 10, isMinor: true)) == 2) // B♭ minor, a fifth away
+        let a = MusicalKey(tonic: 9, isMinor: true) // 8A
+        #expect(a.distance(to: a) == 0)
+        #expect(a.distance(to: MusicalKey(tonic: 0, isMinor: false)) == 0) // relative major
+        #expect(a.distance(to: MusicalKey(tonic: 4, isMinor: true)) == 1)  // E minor: a fifth round the wheel
+        #expect(a.distance(to: MusicalKey(tonic: 11, isMinor: true)) == 2) // B minor: a whole tone
+        #expect(a.distance(to: MusicalKey(tonic: 0, isMinor: true)) == 2)  // C minor: a minor third
+        let tritone = MusicalKey(tonic: 3, isMinor: true) // D♯ minor, opposite 8A on the wheel
+        #expect(a.distance(to: tritone) == 3) // the tritone is the worst distance
+        #expect(tritone.distance(to: a) == 3) // and the wheel is symmetric
+        #expect(a.distance(to: MusicalKey(tonic: 10, isMinor: true)) == 3) // B♭ minor: a minor second, also worst
         #expect(a.distance(to: MusicalKey(tonic: 6, isMinor: false)) == 3) // F♯ major, far away
     }
 }

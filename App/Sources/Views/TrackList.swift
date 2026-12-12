@@ -1,8 +1,13 @@
+import AppKit
 import LibraryKit
 import PlayerCore
 import SwiftUI
 
 /// Vertical track list used by album, playlist and artist pages.
+///
+/// Only the rows in (or near) the visible part of the enclosing scroll view are built: a playlist of tens of thousands
+/// of songs would otherwise create a row body for every one of them. Rows are a fixed height, so the rows that are not
+/// built are replaced by padding of exactly the same height and the scroll view keeps its full content size.
 struct TrackList: View {
     enum Style { case album, playlist }
 
@@ -15,36 +20,96 @@ struct TrackList: View {
     /// Album the list belongs to (album page, flipped Shelf cover): its songs' menus skip "Go to Album".
     var albumKey: String? = nil
     @Environment(AppModel.self) private var model
+    @AppStorage(PlayerBarDensity.key) private var density = PlayerBarDensity.automatic
     @State private var selection: Set<Int64> = []
+    @State private var window: NSWindow?
+    @State private var visibleRange: Range<Int> = 0..<0
+    @State private var frameBox = FrameBox()
+
+    /// Fixed height of a row (its divider is an overlay), so the unbuilt rows can be reserved as padding.
+    private var rowHeight: CGFloat {
+        let base: CGFloat = isCompact ? 36 : (style == .album ? 44 : 48)
+        switch density {
+        case .automatic, .medium: return base
+        case .compact: return style == .playlist ? max(30, base - 6) : base
+        case .full: return base + 6
+        }
+    }
+
+    private var viewportHeight: CGFloat { window?.contentView?.bounds.height ?? 900 }
+
+    /// The rows to build. Before the first measurement, the start of the list, so it is never blank.
+    private var shownRange: Range<Int> {
+        if visibleRange.isEmpty, !tracks.isEmpty { return 0..<min(tracks.count, 40) }
+        return visibleRange
+    }
 
     var body: some View {
-        LazyVStack(spacing: 0) {
-            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                TrackRow(track: track, index: index, style: style, isSelected: selection.contains(track.id ?? -1),
-                         showsQuality: showsQuality, isCompact: isCompact,
-                         menuTracks: { selectedTracks(including: track) }, contextAlbumKey: albumKey) {
-                    model.play(tracks, startAt: index)
-                }
-                    .contentShape(.rect)
-                    .onTapGesture(count: 2) { model.play(tracks, startAt: index) }
-                    .simultaneousGesture(TapGesture().onEnded {
-                        if let id = track.id { selection = [id] }
-                    })
-                    .contextMenu { TrackContextMenu(tracks: selectedTracks(including: track), contextAlbumKey: albumKey) }
-                    // The selected songs when it is one of them.
-                    .draggable(TrackTransfer(ids: selectedTracks(including: track).compactMap(\.id)))
-                if index < tracks.count - 1 {
-                    // Aligned with the title in both styles (padding + number column or cover + spacing).
-                    Divider().padding(.leading, 56)
-                }
+        VStack(spacing: 0) {
+            ForEach(shownRange, id: \.self) { index in
+                row(at: index)
             }
         }
+        .padding(.top, CGFloat(shownRange.lowerBound) * rowHeight)
+        .padding(.bottom, CGFloat(max(0, tracks.count - shownRange.upperBound)) * rowHeight)
+        .background(WindowReader(window: $window).frame(width: 0, height: 0))
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+            frameBox.frame = frame
+            updateVisible(frame)
+        }
+        .onChange(of: tracks.count) { _, _ in updateVisible(frameBox.frame) }
+        .onChange(of: rowHeight) { _, _ in updateVisible(frameBox.frame) }
+    }
+
+    private func row(at index: Int) -> some View {
+        let track = tracks[index]
+        return TrackRow(track: track, index: index, style: style, isSelected: selection.contains(track.id ?? -1),
+                        showsQuality: showsQuality, isCompact: isCompact, rowHeight: rowHeight,
+                        menuTracks: { selectedTracks(including: track) }, contextAlbumKey: albumKey) {
+            model.play(tracks, startAt: index)
+        }
+        .contentShape(.rect)
+        .onTapGesture(count: 2) { model.play(tracks, startAt: index) }
+        .simultaneousGesture(TapGesture().onEnded {
+            if let id = track.id { selection = [id] }
+        })
+        .contextMenu { TrackContextMenu(tracks: selectedTracks(including: track), contextAlbumKey: albumKey) }
+        // The selected songs when it is one of them.
+        .draggable(TrackTransfer(ids: selectedTracks(including: track).compactMap(\.id)))
+        .overlay(alignment: .bottom) {
+            // Aligned with the title in both styles (padding + number column or cover + spacing).
+            if index < tracks.count - 1 {
+                Divider().padding(.leading, 56)
+            }
+        }
+    }
+
+    /// Which rows the enclosing scroll view shows, from the list's frame in the window. The window height is an upper
+    /// bound for the page's own viewport, so a few extra rows may be built, never too few.
+    private func updateVisible(_ frame: CGRect) {
+        guard !tracks.isEmpty, rowHeight > 0 else {
+            visibleRange = 0..<0
+            return
+        }
+        let overscan = 8
+        let top = max(0, -frame.minY)
+        let bottom = min(frame.height, viewportHeight - frame.minY)
+        let first = max(0, Int((top / rowHeight).rounded(.down)) - overscan)
+        let last = min(tracks.count, Int((max(bottom, top) / rowHeight).rounded(.up)) + overscan)
+        let range = first..<max(first, last)
+        if range != visibleRange { visibleRange = range }
     }
 
     private func selectedTracks(including track: Track) -> [Track] {
         guard let id = track.id, selection.contains(id), selection.count > 1 else { return [track] }
         return tracks.filter { selection.contains($0.id ?? -1) }
     }
+}
+
+/// The last measured frame, kept off the view's state: scrolling changes it every frame and only the visible range
+/// (which changes once per row) should redraw the list.
+private final class FrameBox {
+    var frame: CGRect = .zero
 }
 
 struct TrackRow: View {
@@ -54,6 +119,8 @@ struct TrackRow: View {
     var isSelected: Bool
     var showsQuality = false
     var isCompact = false
+    /// Fixed height from the list, so offscreen rows can be reserved without building them.
+    var rowHeight: CGFloat = 0
     /// Songs the "⋯" menu acts on: the multi-selection when this row is part of it, otherwise this song.
     var menuTracks: () -> [Track] = { [] }
     var contextAlbumKey: String? = nil
@@ -143,12 +210,12 @@ struct TrackRow: View {
             Text(formatDuration(track.duration))
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.secondary)
-            // Shown on hover like Apple Music; the space is always reserved so the duration does not shift.
+            // Always visible, with a hover container: a control that only appears on hover is hard to discover.
             TrackMenuButton(tracks: menuTracks, contextAlbumKey: contextAlbumKey)
-                .opacity(isRowHovered || isSelected ? 1 : 0)
         }
         .padding(.horizontal, Self.rowLeadingPadding)
         .padding(.vertical, isCompact ? 5 : (style == .album ? 9 : 6))
+        .frame(height: rowHeight > 0 ? rowHeight : nil)
         .background(isSelected ? Color.brand.opacity(0.18) : (isRowHovered ? Color.primary.opacity(0.05) : .clear), in: .rect(cornerRadius: 6))
         .onHover { isHovering = $0 }
         // Play target: the row's whole leading strip (padding + icon column or cover, full row height). A real view rather
@@ -211,6 +278,7 @@ struct TrackMenuButton: View {
     var contextAlbumKey: String? = nil
     /// A 16 pt hit target for dense rows (the songs table), instead of the 22 pt one.
     var isCompact = false
+    @State private var isHovering = false
 
     var body: some View {
         Menu {
@@ -218,14 +286,17 @@ struct TrackMenuButton: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
+                .foregroundStyle(isHovering ? .primary : .secondary)
                 .frame(width: isCompact ? 16 : 22, height: isCompact ? 16 : 22)
+                .background(Circle().fill(.primary.opacity(isHovering ? 0.1 : 0)))
                 .contentShape(.rect)
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("More")
+        .onHover { isHovering = $0 }
+        .help("More actions (or right-click the song)")
         .accessibilityLabel("More")
         #if DEBUG
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
@@ -244,12 +315,12 @@ struct TrackContextMenu: View {
     var body: some View {
         Button("Play") { model.play(tracks) }
         Button("Play Next") { model.playNext(tracks) }
-        Button("Mix Next") { model.mixNext(tracks) }
+        Button("Mix Next" + model.shortcuts.hint(.mixNext)) { model.mixNext(tracks) }
         Button("Start Auto Mix Queue") { model.startAutoMixQueue(from: tracks) }
         Button("Add to Up Next") { model.addToUpNext(tracks) }
         Divider()
         if tracks.count == 1, let track = tracks.first {
-            Button(track.isLoved ? "Undo Love" : "Love") { model.toggleLoved(track) }
+            Button((track.isLoved ? "Undo Love" : "Love") + model.shortcuts.hint(.love)) { model.toggleLoved(track) }
         }
         Menu("Add to Playlist") {
             Button("New Playlist") { model.newPlaylist(with: tracks) }

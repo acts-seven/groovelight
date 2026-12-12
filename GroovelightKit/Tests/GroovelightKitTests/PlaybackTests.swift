@@ -580,6 +580,106 @@ struct PlaybackTests {
         player.rate = 5
         #expect(player.rate == 2)
     }
+
+    /// Key lock moves the tempo match from the pitch fader (varispeed) to the time pitch node (pitch preserved).
+    @Test(.timeLimit(.minutes(1))) func keyLockMovesTheTempoMatchToTheTimePitchNode() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-keylock-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(8, albums: ["X", "Y"], in: directory).enumerated().map { index, item in
+            var copy = item
+            copy.bpm = index == 0 ? 120 : 124
+            return copy
+        }
+        let player = PlaybackController()
+        player.volume = 0
+        player.beatmatchEnabled = true
+        player.crossfadeDuration = 2
+        #expect(!player.keyLockEnabled) // off by default: the old turntable behaviour
+
+        func mixOnce() async throws {
+            player.play(items)
+            try await Task.sleep(for: .milliseconds(400))
+            player.mixNextNow()
+            for _ in 0..<100 where !player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+            #expect(player.isMixing)
+        }
+
+        try await mixOnce()
+        var index = player.currentDeckIndex
+        // Turntable: the pitch fader does the match, the time pitch stays at the speed setting.
+        #expect(abs(player.deckMatchRates[index] - 120.0 / 124.0) < 0.005)
+        #expect(abs(player.deckRates[index] - 1) < 0.001)
+        player.stop()
+
+        player.keyLockEnabled = true
+        try await mixOnce()
+        index = player.currentDeckIndex
+        // Key lock: the time pitch node does the match, the pitch fader stays off.
+        #expect(abs(player.deckMatchRates[index] - 1) < 0.001)
+        #expect(abs(player.deckRates[index] - 120.0 / 124.0) < 0.005)
+        player.stop()
+    }
+
+    /// The bass swap no longer needs beatmatch, and it trades around the middle of the fade, not across the whole of it.
+    @Test(.timeLimit(.minutes(1))) func bassSwapTradesAroundTheMiddleWithoutBeatmatch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-bass-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(8, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.crossfadeDuration = 4
+        player.beatmatchEnabled = false
+        player.bassSwapEnabled = true
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        player.mixNextNow()
+        #expect(player.isMixing)
+
+        // Before the middle: the outgoing deck still has its low end.
+        for _ in 0..<40 where player.mixProgress < 0.35 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.deckFadeFilterFrequencies[0].lowPass > 10_000,
+                "low-pass at \(player.deckFadeFilterFrequencies[0].lowPass) Hz before the midpoint")
+        // After the middle: the bass has changed hands (the trade window is ~1 s of a 4 s fade).
+        for _ in 0..<80 where player.mixProgress < 0.7 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(player.mixProgress >= 0.7)
+        #expect(abs(player.deckFadeFilterFrequencies[0].lowPass - 200) < 1)
+        #expect(abs(player.deckFadeFilterFrequencies[1].highPass - 20) < 1)
+        player.stop()
+    }
+
+    /// Turning normalization on levels both decks, not only the one playing.
+    @Test(.timeLimit(.minutes(1))) func normalizationGainReachesBothDecks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-norm-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(6, albums: ["X"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(player.deckGains == [0, 0]) // off: no gain on either deck
+        player.normalization = .track
+        #expect(abs(player.deckGains[0] - -6) < 0.01)
+        #expect(abs(player.deckGains[1] - -6) < 0.01, "the deck waiting for the mix gets the gain too")
+        player.stop()
+    }
+
+    /// The chosen crossfade curve drives the two decks' volumes.
+    @Test(.timeLimit(.minutes(1))) func linearCrossfadeCurveDrivesBothDecks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-curve-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(6, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0.5
+        player.crossfadeCurve = .linear
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(400))
+        player.setCrossfader(0.5)
+        #expect(player.isMixing)
+        // Linear at the midpoint: a quarter of the volume on each deck (equal power would give ~0.354).
+        #expect(abs(Double(player.deckOutputVolumes[0]) - 0.25) < 0.01)
+        #expect(abs(Double(player.deckOutputVolumes[1]) - 0.25) < 0.01)
+        player.stop()
+    }
 }
 
 /// Loudness measurement (EBU R128) against known levels.

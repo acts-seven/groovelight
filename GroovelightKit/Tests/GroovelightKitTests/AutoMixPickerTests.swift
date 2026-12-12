@@ -43,8 +43,8 @@ struct AutoMixPickerTests {
         let tooSlow = Self.step(current, Self.song(3, bpm: 100, key: Self.am))
         #expect(AutoMixPicker.score(tooSlow) == nil)
 
-        // Just inside the stretch limit is fine.
-        #expect(AutoMixPicker.score(Self.step(current, Self.song(4, bpm: 128, key: Self.am))) != nil)
+        // Just inside the stretch limit is fine (126 against 120 is a 5% stretch, inside the default 6%).
+        #expect(AutoMixPicker.score(Self.step(current, Self.song(4, bpm: 126, key: Self.am))) != nil)
 
         // The same song an octave down is the same tempo once folded.
         let halfTime = Self.step(current, Self.song(5, bpm: 60, key: Self.am))

@@ -15,8 +15,8 @@ struct Groovelight: ParsableCommand {
             version: Runner.version,
             subcommands: [Status.self, Search.self, Import.self, FixMetadata.self, Organize.self, Undo.self, Rescan.self,
                           Play.self, Pause.self, Resume.self, Toggle.self, Next.self, Previous.self, Stop.self, NowPlaying.self, Artwork.self,
-                          Playlists.self, CreatePlaylist.self, AddToPlaylist.self, Today.self, Stats.self,
-                          Backup.self, MCP.self]
+                          Playlists.self, CreatePlaylist.self, AddToPlaylist.self, ExportPlaylist.self, Today.self, Stats.self,
+                          Backup.self, SyncStatus.self, ShowWindow.self, HideWindow.self, Quit.self, MCP.self, Completion.self]
         )
     }
 }
@@ -240,6 +240,39 @@ struct NowPlaying: ParsableCommand {
     func run() throws { try Runner.execute(.nowPlaying, output: output) }
 }
 
+// MARK: - The app
+
+struct Quit: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Quit Groovelight.")
+    @OptionGroup var output: OutputOptions
+
+    func run() throws {
+        guard ControlClient.isAvailable() else {
+            print("Groovelight is not running.")
+            return
+        }
+        try Runner.execute(.quit, output: output)
+    }
+}
+
+struct ShowWindow: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "show-window", abstract: "Bring the library window forward, opening it when it was closed.")
+    @OptionGroup var output: OutputOptions
+    func run() throws { try Runner.execute(.showWindow, output: output) }
+}
+
+struct HideWindow: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "hide-window", abstract: "Hide the library window.")
+    @OptionGroup var output: OutputOptions
+    func run() throws { try Runner.execute(.hideWindow, output: output) }
+}
+
+struct SyncStatus: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "sync-status", abstract: "Show library folder sync and wireless sync status.")
+    @OptionGroup var output: OutputOptions
+    func run() throws { try Runner.execute(.syncStatus, output: output) }
+}
+
 struct Artwork: ParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Save or print a song's cover (a 256-pixel JPEG).",
                                                     discussion: "Song ids come from search and now-playing. With --json, the image comes in base64.")
@@ -313,6 +346,47 @@ struct AddToPlaylist: ParsableCommand {
     func run() throws { try Runner.execute(.addToPlaylist(playlist: playlist, songIds: songs), output: output) }
 }
 
+struct ExportPlaylist: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "export-playlist",
+        abstract: "Save a playlist as an M3U8 file (Loved Songs included).",
+        discussion: "The file lists the songs' paths, so other players and DJ apps can open it: groovelight export-playlist \"Gino's Best\" --output ~/Desktop/best.m3u8"
+    )
+    @Argument(help: "The playlist's name.")
+    var playlist: String
+    @Option(help: "Where to write it (default: <playlist>.m3u8 in this folder).")
+    var output: String?
+
+    func run() throws {
+        try Runner.ensureRunning()
+        let reply = try ControlClient.send(.playlistSongs(playlist: playlist))
+        if let error = reply.error { throw ToolError(error) }
+        guard case .object(let fields) = reply.data, case .array(let songs)? = fields["songs"] else {
+            throw ToolError(reply.summary ?? "The playlist could not be read.")
+        }
+        let name = fields["playlist"]?.stringValue ?? playlist
+        var lines = ["#EXTM3U", "#PLAYLIST:\(name)"]
+        for song in songs {
+            let title = song["title"]?.stringValue ?? ""
+            let artist = song["artist"]?.stringValue ?? ""
+            var seconds = 0
+            if case .number(let duration)? = song["duration"] { seconds = Int(duration.rounded()) }
+            let path = song["path"]?.stringValue ?? ""
+            lines.append("#EXTINF:\(seconds),\(artist.isEmpty ? "" : artist + " - ")\(title)")
+            lines.append(path)
+        }
+        let destination = Self.destination(for: output, playlist: name)
+        try (lines.joined(separator: "\n") + "\n").write(toFile: destination, atomically: true, encoding: .utf8)
+        print("Saved \(songs.count) songs to \(destination).")
+    }
+
+    /// The file to write: --output (with ~ expanded), or <playlist>.m3u8 in this folder.
+    static func destination(for output: String?, playlist: String) -> String {
+        let name = output ?? playlist.replacingOccurrences(of: "/", with: "-") + ".m3u8"
+        return URL(fileURLWithPath: (name as NSString).expandingTildeInPath).standardizedFileURL.path
+    }
+}
+
 // MARK: - Backups
 
 struct Backup: ParsableCommand {
@@ -345,7 +419,7 @@ struct BackupScheduled: ParsableCommand {
                                                     shouldDisplay: false)
 
     static var cache: URL {
-        URL.cachesDirectory.appendingPathComponent("dev.irwingbraga.groovelight.cli/next-backup")
+        URL.cachesDirectory.appendingPathComponent("dev.actsseven.numusic.cli/next-backup")
     }
 
     func run() throws {
@@ -365,6 +439,29 @@ struct BackupScheduled: ParsableCommand {
         }
         if let summary = reply.summary { print(summary) }
         if let error = reply.error { throw ToolError(error) }
+    }
+}
+
+// MARK: - Shell completion
+
+struct Completion: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "completion",
+        abstract: "Print a shell completion script (zsh, bash or fish).",
+        discussion: "Install it where your shell reads completions: groovelight completion zsh > ~/.zsh/completion/_groovelight"
+    )
+    @Argument(help: "The shell: zsh, bash or fish (default: the one you are using).")
+    var shell: String?
+
+    func run() throws {
+        let chosen: CompletionShell
+        if let shell {
+            guard let parsed = CompletionShell(rawValue: shell) else { throw ValidationError("The shell is one of: zsh, bash, fish.") }
+            chosen = parsed
+        } else {
+            chosen = CompletionShell.autodetected() ?? .zsh
+        }
+        print(Groovelight.completionScript(for: chosen))
     }
 }
 

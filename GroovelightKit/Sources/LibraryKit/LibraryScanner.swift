@@ -158,6 +158,8 @@ public actor LibraryScanner {
         var summary = ScanSummary()
         var seenPaths = Set<String>()
         var changed: [FileInfo] = []
+        // Albums whose songs were saved or removed: their composer grouping is worked out again at the end.
+        var affectedAlbumKeys = Set<String>()
         // Songs beside a new or changed cover image are read again for it.
         func coverChanged(_ url: URL) -> Bool { refreshArtwork.contains(url.deletingLastPathComponent().path) }
         for file in files {
@@ -244,7 +246,7 @@ public actor LibraryScanner {
                     }
                 }
                 if batch.count >= 200 {
-                    try await save(batch)
+                    affectedAlbumKeys.formUnion(try await save(batch))
                     batch.removeAll(keepingCapacity: true)
                 }
                 if processed % 25 == 0 {
@@ -269,7 +271,7 @@ public actor LibraryScanner {
             }
             batch += tracks
         }
-        try await save(batch)
+        affectedAlbumKeys.formUnion(try await save(batch))
 
         // Remove tracks whose files (or cue tracks) disappeared. Only when gone for sure: a drive with read errors
         // can hide whole folders from the listing, and removing their songs would lose their history (they would come
@@ -287,13 +289,20 @@ public actor LibraryScanner {
         if !missing.isEmpty {
             guard Self.isReadableFolder(rootURL) else { throw ScanError.folderUnavailable(root.path) }
             summary.removed = missing.count
-            _ = try await database.writer.write { db in try Track.deleteAll(db, keys: missing) }
+            affectedAlbumKeys.formUnion(try await database.writer.write { db in
+                let placeholders = Array(repeating: "?", count: missing.count).joined(separator: ", ")
+                let keys = Set(try String.fetchAll(db, sql: "SELECT DISTINCT albumKey FROM track WHERE id IN (\(placeholders))",
+                                                   arguments: StatementArguments(missing)))
+                try Track.deleteAll(db, keys: missing)
+                return keys
+            })
         }
         let isFull = scope == .full
-        let changedSongs = summary.added + summary.updated + summary.removed > 0
+        let albumsToRegroup = affectedAlbumKeys
         try await database.writer.write { db in
-            // Songs that came, went or changed can move albums between Artists and Composers.
-            if changedSongs { try LibraryDatabase.refreshComposerGroups(db) }
+            // Songs that came, went or changed can move albums between Artists and Composers, and only their albums
+            // are read and updated.
+            if !albumsToRegroup.isEmpty { try LibraryDatabase.refreshComposerGroups(db, albumKeys: albumsToRegroup) }
             if isFull {
                 try db.execute(sql: "UPDATE libraryRoot SET lastScanAt = ?, lastFullScanAt = ? WHERE id = ?", arguments: [Date.now, Date.now, rootId])
             } else {
@@ -363,16 +372,39 @@ public actor LibraryScanner {
         }
     }
 
-    private func save(_ tracks: [Track]) async throws {
-        guard !tracks.isEmpty else { return }
-        try await database.writer.write { db in
+    /// Writes a batch in one transaction, with one prepared insert and one prepared update reused for every song
+    /// (instead of compiling a statement per row). Returns the album keys it touched, for the composer grouping.
+    @discardableResult
+    private func save(_ tracks: [Track]) async throws -> Set<String> {
+        guard !tracks.isEmpty else { return [] }
+        return try await database.writer.write { db in
+            // Every song row has the same columns; take them from the batch, not from a hand-written list.
+            var columnSet = Set<String>()
+            for track in tracks { columnSet.formUnion(try track.databaseDictionary.keys) }
+            let columns = columnSet.sorted()
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO track (\(columns.joined(separator: ", ")))
+                VALUES (\(columns.map { ":" + $0 }.joined(separator: ", ")))
+                """)
+            let updated = columns.filter { $0 != "id" }
+            let update = try db.makeStatement(sql: """
+                UPDATE track SET \(updated.map { "\($0) = :\($0)" }.joined(separator: ", ")) WHERE id = :id
+                """)
+            var albumKeys = Set<String>()
             for var track in tracks {
-                if track.id != nil {
-                    try track.update(db)
+                albumKeys.insert(track.albumKey)
+                let dictionary = try track.databaseDictionary
+                // Every placeholder bound, even for a column this row leaves nil.
+                var values: [String: (any DatabaseValueConvertible)?] = [:]
+                for column in columns { values[column] = dictionary[column] ?? nil }
+                if track.id == nil {
+                    try insert.execute(arguments: StatementArguments(values))
+                    track.id = db.lastInsertedRowID
                 } else {
-                    try track.insert(db)
+                    try update.execute(arguments: StatementArguments(values))
                 }
             }
+            return albumKeys
         }
     }
 

@@ -23,16 +23,23 @@ public struct MusicalKey: Sendable, Hashable, Codable {
         return "\(majors[index])\(isMinor ? "A" : "B")"
     }
 
-    /// How well two keys mix: 0 = identical or relative (same Camelot number), 1 = one step on the wheel,
-    /// 2 = a perfect fifth apart, 3 = incompatible. Lower is better.
+    /// How well two keys mix, as steps round the Camelot wheel. The wheel is a circle of fifths, so one step
+    /// is a perfect fifth, two a whole tone, three a minor third, four a major third, five (or seven) a minor
+    /// second and six the tritone. The further round, the worse, and the tritone is the worst of all.
+    /// 0 = identical or relative (same Camelot number), 1 = a perfect fifth, 2 = a whole tone or a minor
+    /// third, 3 = the dissonant side of the wheel (a major third or worse). Lower is better.
     public func distance(to other: MusicalKey) -> Int {
         if camelot.dropLast() == other.camelot.dropLast() { return 0 }
         let a = Int(camelot.dropLast()) ?? 0
         let b = Int(other.camelot.dropLast()) ?? 0
         let difference = abs(a - b)
-        if difference == 1 || difference == 11 { return 1 }
-        if difference == 5 || difference == 7 { return 2 }
-        return 3
+        // The wheel is a circle: 11 steps one way is 1 step the other.
+        let steps = min(difference, 12 - difference)
+        switch steps {
+        case 1: return 1
+        case 2, 3: return 2
+        default: return 3
+        }
     }
 }
 

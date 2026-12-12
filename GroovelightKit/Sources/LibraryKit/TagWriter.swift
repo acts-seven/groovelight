@@ -8,10 +8,15 @@ public enum TagWriter {
         public var modifiedAt: Date
     }
 
-    /// Writes the fields set in `metadata` (others are left untouched), plus optional lyrics and front cover.
-    /// Returns the file's new size and modification date.
+    /// Writes the fields set in `metadata` (others are left untouched), plus optional lyrics, front cover and
+    /// ReplayGain gains. Returns the file's new size and modification date.
+    ///
+    /// A gain is written both as the `REPLAYGAIN_*` text tags and as the ID3v2 `RVA2` relative-volume frames
+    /// (identification "track"/"album", master channel), so a normalization edit is read back by every player.
     @discardableResult
-    public static func write(_ metadata: TrackMetadata, lyrics: String? = nil, frontCover: Data? = nil, to url: URL) throws -> Result {
+    public static func write(_ metadata: TrackMetadata, lyrics: String? = nil, frontCover: Data? = nil,
+                             replayGainTrackGain: Double? = nil, replayGainAlbumGain: Double? = nil,
+                             to url: URL) throws -> Result {
         let file = try AudioFile(readingPropertiesAndMetadataFrom: url)
         let tags = file.metadata
         // Set fields are written; an empty string or 0 removes the tag.
@@ -46,6 +51,9 @@ public enum TagWriter {
         if let value = text(metadata.musicBrainzReleaseId) { tags.musicBrainzReleaseID = value }
         if let value = text(metadata.lyrics) { tags.lyrics = value }
         if let lyrics { tags.lyrics = lyrics }
+        // The metadata writer turns these into the RVA2 frames (and REPLAYGAIN_* tags) on the way out.
+        if let replayGainTrackGain { tags.replayGainTrackGain = replayGainTrackGain }
+        if let replayGainAlbumGain { tags.replayGainAlbumGain = replayGainAlbumGain }
         if let frontCover {
             tags.removeAttachedPicturesOfType(.frontCover)
             tags.attachPicture(AttachedPicture(imageData: frontCover, type: .frontCover, description: nil))

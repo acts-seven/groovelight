@@ -1,5 +1,13 @@
 import Foundation
 
+/// What a tempo match does to the incoming song's pitch.
+public enum PitchMode: Sendable, Equatable {
+    /// Preserve the pitch while the tempo changes (key lock), so a harmonic mix stays in key.
+    case keyLock
+    /// Let the pitch follow the speed, like a turntable.
+    case turntable
+}
+
 /// A planned, beat-matched transition from one song to the next.
 public struct MixPlan: Sendable, Equatable {
     /// Playback rate to give the incoming song so its beat matches the outgoing one (1 = same tempo).
@@ -15,12 +23,19 @@ public struct MixPlan: Sendable, Equatable {
     public var phraseBeats: Int
     /// Fade progress 0...1 at which the bass swaps (the classic DJ move).
     public var bassSwapProgress: Double
+    /// Whether the tempo match preserves the incoming song's pitch (key lock) or moves it with the speed.
+    public var pitchMode: PitchMode = .turntable
+
+    /// True when the tempo match preserves the incoming song's pitch.
+    public var keyLock: Bool { pitchMode == .keyLock }
 }
 
 /// Plans beat-matched mixes: octave-correct tempo matching, phrase-aligned starts, and stretch limits.
 public enum MixPlanner {
-    /// How far a song may be stretched before it sounds wrong (8%).
-    public static let maxStretch = 0.08
+    /// How far a song may be stretched before it sounds wrong (6%).
+    public static let maxStretch = 0.06
+    /// The wide stretch limit for material that tolerates it (16%): pass it as `maxStretch`.
+    public static let wideStretch = 0.16
 
     /// The octave of `bpm` closest to `target` (a 70 BPM song against 140 becomes 140).
     public static func octaveAdjusted(_ bpm: Double, nearest target: Double) -> Double {
@@ -45,7 +60,8 @@ public enum MixPlanner {
     /// first downbeat so the two grids are in phase when the fade begins.
     public static func planFinalPhrase(outgoing: BeatGrid, incoming: BeatGrid, at time: TimeInterval,
                                        duration: TimeInterval, crossfade: TimeInterval,
-                                       maxStretch: Double = maxStretch) -> MixPlan {
+                                       maxStretch: Double = maxStretch,
+                                       pitchMode: PitchMode = .turntable) -> MixPlan {
         let ratio = tempoRatio(outgoing: outgoing.bpm, incoming: incoming.bpm, maxStretch: maxStretch)
         let desired = min(max(0.5, crossfade), duration / 2)
         let phrase = max(0.1, outgoing.secondsPerPhrase)
@@ -63,13 +79,15 @@ public enum MixPlanner {
                        incomingStart: incoming.nextPhrase(after: 0),
                        crossfadeDuration: length,
                        phraseBeats: outgoing.beatsPerBar * outgoing.barsPerPhrase,
-                       bassSwapProgress: 0.5)
+                       bassSwapProgress: 0.5,
+                       pitchMode: pitchMode)
     }
 
     /// Plans a phrase-aligned crossfade: it starts on a phrase boundary of the outgoing song, the incoming
     /// song starts on one of its own, and the incoming song is pitched to the outgoing tempo.
     public static func plan(outgoing: BeatGrid, incoming: BeatGrid, at time: TimeInterval,
-                            crossfade: TimeInterval, maxStretch: Double = maxStretch) -> MixPlan {
+                            crossfade: TimeInterval, maxStretch: Double = maxStretch,
+                            pitchMode: PitchMode = .turntable) -> MixPlan {
         let ratio = tempoRatio(outgoing: outgoing.bpm, incoming: incoming.bpm, maxStretch: maxStretch)
         let length = max(0.5, min(crossfade, outgoing.secondsPerPhrase))
         return MixPlan(tempoRatio: ratio,
@@ -77,7 +95,8 @@ public enum MixPlanner {
                        incomingStart: incoming.nextPhrase(after: 0),
                        crossfadeDuration: length,
                        phraseBeats: outgoing.beatsPerBar * outgoing.barsPerPhrase,
-                       bassSwapProgress: 0.5)
+                       bassSwapProgress: 0.5,
+                       pitchMode: pitchMode)
     }
 
     /// Slack (in seconds) for "not after" comparisons, so rounding noise never rejects a phrase that does fit.
@@ -97,7 +116,9 @@ public enum MixPlanner {
     /// phrase that starts at or after `time` and still ends by `duration`, and the incoming song starts on its
     /// own first downbeat so the two first bars land together. `nil` when no complete phrase fits.
     public static func planPhrase(outgoing: BeatGrid, incoming: BeatGrid, at time: TimeInterval,
-                                  duration: TimeInterval, phraseBars: Int) -> MixPlan? {
+                                  duration: TimeInterval, phraseBars: Int,
+                                  maxStretch: Double = maxStretch,
+                                  pitchMode: PitchMode = .turntable) -> MixPlan? {
         let bars = max(1, phraseBars)
         let bar = outgoing.secondsPerBar
         guard bar.isFinite, bar > 0, time.isFinite, duration.isFinite else { return nil }
@@ -108,12 +129,13 @@ public enum MixPlanner {
         guard start >= max(0, outgoing.barIndex(atOrAfter: time)) else { return nil }
         let crossfadeStart = outgoing.barTime(start)
         guard crossfadeStart >= 0, crossfadeStart + length <= duration + tolerance else { return nil }
-        return MixPlan(tempoRatio: tempoRatio(outgoing: outgoing.bpm, incoming: incoming.bpm),
+        return MixPlan(tempoRatio: tempoRatio(outgoing: outgoing.bpm, incoming: incoming.bpm, maxStretch: maxStretch),
                        crossfadeStart: crossfadeStart,
                        incomingStart: incoming.phraseBoundary(atOrAfter: 0),
                        crossfadeDuration: length,
                        phraseBeats: bars * outgoing.beatsPerBar,
-                       bassSwapProgress: 0.5)
+                       bassSwapProgress: 0.5,
+                       pitchMode: pitchMode)
     }
 
     /// The next boundary of `outgoing` at or after `time` a mix could start on: a phrase boundary when it is

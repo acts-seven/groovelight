@@ -117,6 +117,10 @@ struct PlayerCommands: Commands {
                 Button("Check for Updates…") { Updates.shared.checkForUpdates() }
             }
         }
+        CommandGroup(after: .help) {
+            Button("Keyboard Shortcuts…") { KeyboardShortcutsRequest.show() }
+                .keyboardShortcut("/", modifiers: [.command, .shift])
+        }
         CommandGroup(replacing: .help) {
             Button("Groovelight on GitHub") { NSWorkspace.shared.open(Updates.repository) }
             Button("Report an Issue…") { NSWorkspace.shared.open(Updates.repository.appendingPathComponent("issues")) }

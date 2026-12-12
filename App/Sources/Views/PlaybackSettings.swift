@@ -121,6 +121,23 @@ struct PlaybackSettings: View {
                                 .accessibilityValue("\(tempo?.measured ?? 0) of \(tempo?.total ?? 0) songs measured")
                         }
                         .help("Songs whose tempo, beat grid and key have been measured. Unreadable songs could not be opened: they are tried again in a week.")
+                        HStack(spacing: 10) {
+                            let paused = tempo?.isPaused == true
+                            Button(paused ? "Resume Analysis" : "Pause Analysis") {
+                                if paused { tempo?.resume() } else { tempo?.pause() }
+                            }
+                            .disabled(tempo == nil || (!paused && tempo?.isRunning != true))
+                            if let failures = tempo?.failedTracks, !failures.isEmpty {
+                                DisclosureGroup("\(failures.count) songs could not be read") {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        ForEach(failures.prefix(30)) { track in
+                                            Text(track.title).font(.caption)
+                                            Text(track.reason).font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Button("Re-measure Library for Beatmatching") { confirmingReanalysis = true }
                             .help("Measures beat phase and key for songs that already have a BPM tag. Runs in the background, pausing while music plays.")
                             .alert("Re-measure Library?", isPresented: $confirmingReanalysis) {

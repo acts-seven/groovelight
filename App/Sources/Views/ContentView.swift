@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(AppModel.self) private var model
+    @Environment(ThemeStore.self) private var themes
     @Environment(\.openWindow) private var openWindow
     @State private var systemAppearance = SystemAppearance()
     @FocusState private var isSearchFocused: Bool
@@ -16,6 +17,8 @@ struct ContentView: View {
     @State private var sidebarAutoHidden = false
     @State private var windowWidth: CGFloat = 0
     @State private var playerBarSpan = PlayerBarSpan()
+    @State private var isShowingAppearance = false
+    @State private var isShowingShortcuts = false
 
     /// Sidebar, list and side panel at their usual widths plus a usable page (420 pt).
     private static let roomForFourColumns: CGFloat = 230 + 250 + 420 + 320
@@ -95,6 +98,14 @@ struct ContentView: View {
             // In the toolbar so it stays reachable with the sidebar collapsed; the sidebar's Search item focuses it.
             .searchable(text: $model.searchText, placement: .toolbar, prompt: "Artists, Albums, Songs, Credits")
             .searchFocused($isSearchFocused)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { isShowingAppearance = true } label: {
+                        Label("Appearance", systemImage: "paintpalette")
+                    }
+                    .help("Appearance, themes and the player bar size")
+                }
+            }
             .onSubmit(of: .search) { RecentSearches.add(model.searchText) }
             .onChange(of: model.selection) { _, selection in
                 if selection == .search { isSearchFocused = true }
@@ -137,7 +148,14 @@ struct ContentView: View {
             return true
         }
         .environment(playerBarSpan)
+        .environment(\.theme, themes.current)
+        .tint(themes.current.brand)
         .modifier(AppSheets())
+        .sheet(isPresented: $isShowingAppearance) { AppearanceSettingsView() }
+        .sheet(isPresented: $isShowingShortcuts) { KeyboardShortcutsView() }
+        .onReceive(NotificationCenter.default.publisher(for: .showKeyboardShortcuts)) { _ in
+            isShowingShortcuts = true
+        }
         .alert("Groovelight", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK") { model.errorMessage = nil }
         } message: {
@@ -426,7 +444,7 @@ private struct DropToImportOverlay: View {
 }
 
 extension Color {
-    /// Groovelight's navy (lighter in dark mode, for contrast), used as the tint of every window and for highlights,
-    /// whatever accent color the system uses.
-    static let brand = Color("AccentColor")
+    /// Groovelight's brand color, from the chosen theme (see ThemeStore): every view that uses it follows the theme,
+    /// including those with no ThemeStore in their environment.
+    static var brand: Color { ThemeStore.currentTheme.brand }
 }

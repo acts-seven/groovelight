@@ -9,16 +9,19 @@ public struct AppleMusicXMLTrack: Sendable, Equatable {
     public var album: String?
     public var size: Int64?
     public var persistentID: String?
+    /// Length in seconds (the XML's "Total Time" is milliseconds).
+    public var duration: Double?
     public var favorited: Bool
 
     public init(location: String? = nil, name: String? = nil, artist: String? = nil, album: String? = nil,
-                size: Int64? = nil, persistentID: String? = nil, favorited: Bool = false) {
+                size: Int64? = nil, persistentID: String? = nil, duration: Double? = nil, favorited: Bool = false) {
         self.location = location
         self.name = name
         self.artist = artist
         self.album = album
         self.size = size
         self.persistentID = persistentID
+        self.duration = duration
         self.favorited = favorited
     }
 
@@ -151,7 +154,11 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
         case "string":
             apply(value)
         case "integer":
-            if currentKey == "Size" { apply(Int64(value)) }
+            if currentKey == "Size" {
+                apply(Int64(value))
+            } else if currentKey == "Total Time", let milliseconds = Int64(value) {
+                apply(Double(milliseconds) / 1000)
+            }
         case "true":
             if currentKey == "Favorited" { apply(true) }
         case "false":
@@ -186,6 +193,8 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
             }
         case let size as Int64:
             track.size = size
+        case let seconds as Double:
+            track.duration = seconds
         case let flag as Bool:
             track.favorited = flag
         default:

@@ -12,14 +12,43 @@ public struct BeatGrid: Sendable, Equatable, Codable {
     public var beatsPerBar: Int
     /// Bars in a phrase: the unit DJs mix on (8 bars is the classic).
     public var barsPerPhrase: Int
+    /// How sure the downbeat (beat 1 of the bar) placement was, 0...1, measured separately from the
+    /// tempo confidence. `nil` when it has not been measured.
+    public var downbeatConfidence: Double?
+    /// The bar index the first phrase begins on (0: the first bar). A percussion intro before phrase 1
+    /// can push it later, so phrase boundaries are counted from here.
+    public var phraseStartBar: Int
+    /// A hand-edited grid: re-analysis must not replace it.
+    public var isLocked: Bool
 
     public init(bpm: Double, firstBeat: TimeInterval, confidence: Double = 1,
-                beatsPerBar: Int = 4, barsPerPhrase: Int = 8) {
+                beatsPerBar: Int = 4, barsPerPhrase: Int = 8,
+                downbeatConfidence: Double? = nil, phraseStartBar: Int = 0, isLocked: Bool = false) {
         self.bpm = bpm
         self.firstBeat = firstBeat
         self.confidence = confidence
         self.beatsPerBar = max(1, beatsPerBar)
         self.barsPerPhrase = max(1, barsPerPhrase)
+        self.downbeatConfidence = downbeatConfidence
+        self.phraseStartBar = max(0, phraseStartBar)
+        self.isLocked = isLocked
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bpm, firstBeat, confidence, beatsPerBar, barsPerPhrase, downbeatConfidence, phraseStartBar, isLocked
+    }
+
+    /// Decodes grids saved before the newer fields existed: a missing field keeps its default meaning.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bpm = try container.decode(Double.self, forKey: .bpm)
+        firstBeat = try container.decode(TimeInterval.self, forKey: .firstBeat)
+        confidence = try container.decodeIfPresent(Double.self, forKey: .confidence) ?? 1
+        beatsPerBar = max(1, try container.decodeIfPresent(Int.self, forKey: .beatsPerBar) ?? 4)
+        barsPerPhrase = max(1, try container.decodeIfPresent(Int.self, forKey: .barsPerPhrase) ?? 8)
+        downbeatConfidence = try container.decodeIfPresent(Double.self, forKey: .downbeatConfidence)
+        phraseStartBar = max(0, try container.decodeIfPresent(Int.self, forKey: .phraseStartBar) ?? 0)
+        isLocked = try container.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
     }
 
     public var secondsPerBeat: Double { bpm > 0 ? 60 / bpm : .infinity }
@@ -42,11 +71,12 @@ public struct BeatGrid: Sendable, Equatable, Codable {
         beatTime(beatIndex(at: time) + 1)
     }
 
-    /// Time of the first phrase boundary (every `barsPerPhrase` bars) strictly after `time`.
+    /// Time of the first phrase boundary (every `barsPerPhrase` bars from `phraseStartBar`) strictly after `time`.
     public func nextPhrase(after time: TimeInterval) -> TimeInterval {
-        guard secondsPerPhrase.isFinite, secondsPerPhrase > 0 else { return time }
-        let index = ((time - firstBeat) / secondsPerPhrase).rounded(.down)
-        return firstBeat + (index + 1) * secondsPerPhrase
+        guard secondsPerPhrase.isFinite, secondsPerPhrase > 0, secondsPerBar.isFinite else { return time }
+        let start = firstBeat + Double(phraseStartBar) * secondsPerBar
+        let index = ((time - start) / secondsPerPhrase).rounded(.down)
+        return start + (index + 1) * secondsPerPhrase
     }
 
     /// How far `time` is from the nearest beat, in seconds (negative: before it).
@@ -83,11 +113,13 @@ public struct BeatGrid: Sendable, Equatable, Codable {
         firstBeat + Double(index) * secondsPerBar
     }
 
-    /// The bar index of the first phrase boundary at or after `time` (a whole number of `barsPerPhrase` bars).
+    /// The bar index of the first phrase boundary at or after `time` (a whole number of `barsPerPhrase`
+    /// bars counted from `phraseStartBar`).
     public func phraseBarIndex(atOrAfter time: TimeInterval) -> Int {
         let first = barIndex(atOrAfter: time)
         let phrase = max(1, barsPerPhrase)
-        let offset = ((first % phrase) + phrase) % phrase
+        let start = ((phraseStartBar % phrase) + phrase) % phrase
+        let offset = ((first - start) % phrase + phrase) % phrase
         return offset == 0 ? first : first + (phrase - offset)
     }
 

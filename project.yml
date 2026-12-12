@@ -65,7 +65,6 @@ targets:
       # The command line tool, inside the app (Contents/Helpers/groovelight).
       - target: groovelight-cli
         embed: true
-        codeSign: false
         copy:
           destination: wrapper
           subpath: Contents/Helpers

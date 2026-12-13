@@ -804,7 +804,7 @@ struct PlaybackTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-bp-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        // Nearly silent tones: bit-perfect playback leaves the samples (and so the level) untouched.
+        // Nearly silent tones keep this hardware test quiet even when volume falls back to the deck mixers.
         func tone(_ name: String, rate: Double) throws -> PlayableItem {
             let url = directory.appendingPathComponent(name)
             let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
@@ -855,8 +855,10 @@ struct PlaybackTests {
         #expect(OutputDevice.systemDefault?.hogOwner != ProcessInfo.processInfo.processIdentifier)
     }
 
-    @Test func bitPerfectFallsBackToDeckVolumeWhenDeviceHasNoVolumeControl() {
-        guard OutputDevice.systemDefault?.volume == nil else { return }
+    @Test(.enabled(if: OutputDevice.systemDefault.map { $0.volume == nil } == true))
+    func bitPerfectFallsBackToDeckVolumeWhenDeviceHasNoVolumeControl() throws {
+        let device = try #require(OutputDevice.systemDefault)
+        #expect(device.volume == nil)
         let player = PlaybackController()
         let restoredVolume = player.volume
         defer {
@@ -878,6 +880,37 @@ struct PlaybackTests {
         #expect(player.volume == restoredVolume)
         #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - Double(restoredVolume)) < 0.001)
     }
+
+    #if os(macOS)
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"] != nil), .timeLimit(.minutes(1)))
+    func pyroBitPerfectRestoresDeviceVolumeOnToggleOff() throws {
+        let rawID = try #require(ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"])
+        let output = OutputDevice(id: try #require(UInt32(rawID)))
+        try #require(output.name == "BlackHole 2ch", "This test requires a private BlackHole 2ch output.")
+        let originalDeviceVolume = try #require(output.volume, "BlackHole 2ch must expose a volume control.")
+        let systemDefaultID = OutputDevice.systemDefault?.id
+        defer { output.setVolume(originalDeviceVolume) }
+
+        let player = PlaybackController()
+        try player.routeOutput(to: output)
+        defer {
+            player.stop()
+            player.bitPerfect = false
+        }
+
+        player.volume = 0.35
+        player.bitPerfect = true
+        player.volume = 0.2
+        #expect(abs(Double(output.volume ?? -1) - 0.2) < 0.001)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - 1) < 0.001)
+
+        player.bitPerfect = false
+        #expect(abs(Double(output.volume ?? -1) - Double(originalDeviceVolume)) < 0.001)
+        #expect(player.volume == 0.2)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - 0.2) < 0.001)
+        #expect(OutputDevice.systemDefault?.id == systemDefaultID)
+    }
+    #endif
 
     /// The position follows what is heard: it trails the rendered audio by the chain's delay (the speed node holds back
     /// about 90 ms), and the estimate between updates moves with the clock instead of in 250 ms steps.

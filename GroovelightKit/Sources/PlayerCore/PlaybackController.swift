@@ -151,6 +151,8 @@ public final class PlaybackController {
     @ObservationIgnored private var isSyncingDeviceVolume = false
     /// The device's rate before bit-perfect mode changed it, put back when the mode is turned off.
     @ObservationIgnored private var originalDeviceRate: Double?
+    /// The device's volume before bit-perfect mode changed it, put back when the mode is turned off.
+    @ObservationIgnored private var originalDeviceVolume: Float?
 
     /// Seconds over which one song fades into the next (0: off, songs follow gaplessly).
     public var crossfadeDuration: TimeInterval = 0 {
@@ -1439,11 +1441,17 @@ public final class PlaybackController {
             deck.setRate(bitPerfect ? 1 : rate)
             deck.setGain(bitPerfect ? nil : gain(for: queue.current))
         }
+        // Restore hardware volume before the deck mixers start applying the app's chosen level again.
+        if wasOn, let original = originalDeviceVolume, let device {
+            device.setVolume(original)
+        }
+        originalDeviceVolume = nil
         completeFade()
         if bitPerfect {
             originalDeviceRate = device?.sampleRate
             // Follow the device's volume only when it actually exposes a volume control.
             if let deviceVolume = device?.volume {
+                originalDeviceVolume = deviceVolume
                 isSyncingDeviceVolume = true
                 volume = deviceVolume
                 isSyncingDeviceVolume = false
@@ -1532,10 +1540,14 @@ public final class PlaybackController {
         device?.setExclusive(bitPerfect && exclusiveAccess)
     }
 
-    /// Gives the device back (exclusive access) and its original rate, when the app quits.
+    /// Gives the device back (exclusive access) and restores its original rate and volume when the app quits.
     public func releaseOutputDevice() {
         cancelRateChange()
         device?.setExclusive(false)
+        if let original = originalDeviceVolume {
+            device?.setVolume(original)
+            originalDeviceVolume = nil
+        }
         if bitPerfect, let original = originalDeviceRate { device?.switchTo(sampleRate: original) }
     }
 

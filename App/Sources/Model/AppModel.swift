@@ -40,6 +40,19 @@ final class AppModel {
     let xmlImporter = AppleMusicXMLImporter()
     let artwork: ArtworkCache
     let player = PlaybackController()
+    #if os(macOS)
+    /// Every selectable Core Audio output, including software outputs such as BlackHole.
+    private(set) var availableOutputDevices: [OutputDevice] = []
+    /// The persisted preference. Nil means System Default; an unavailable name resolves to the system default.
+    private(set) var selectedOutputDeviceName: String?
+    /// The Picker/Menu value: empty means System Default, including when the saved device is absent.
+    var outputSelectionName: String {
+        guard let selectedOutputDeviceName,
+              availableOutputDevices.contains(where: { $0.name == selectedOutputDeviceName }) else { return "" }
+        return selectedOutputDeviceName
+    }
+    var outputSelectionLabel: String { outputSelectionName.isEmpty ? "System Default" : outputSelectionName }
+    #endif
     /// The user's cassettes for Now Playing's cassette skin.
     let cassettes = CassetteStore(folder: CassetteStore.defaultFolder())
     /// The chosen color theme, shared by every window.
@@ -271,6 +284,12 @@ final class AppModel {
         playlistFiles = PlaylistTransfer(model: self)
         wireless = WirelessSyncService(model: self)
         devices = DeviceStore(model: self)
+        #if os(macOS)
+        // PlaybackPrefs.apply already selected the stored output before bit-perfect captured it. Only load the UI list
+        // here; routing again after bit-perfect would be too late and is unnecessary.
+        availableOutputDevices = OutputDevice.outputs
+        selectedOutputDeviceName = PlaybackPrefs.selectedOutputDeviceName()
+        #endif
         // After launch: SwiftUI can create this model before AppKit's application exists (`NSApp` is nil then).
         NotificationCenter.default.addObserver(forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { AppTheme.current.apply() }
@@ -594,6 +613,21 @@ final class AppModel {
         UserDefaults.standard.set(on, forKey: PlaybackPrefs.bitPerfect)
         player.bitPerfect = on
     }
+
+    #if os(macOS)
+    /// Re-enumerates connected outputs and applies the saved choice (or the system-default fallback).
+    func refreshOutputDevices() {
+        availableOutputDevices = OutputDevice.outputs
+        player.selectOutputDevice(OutputDevice.resolve(named: selectedOutputDeviceName))
+    }
+
+    /// Selects any connected output, or System Default when nil, and remembers the choice.
+    func selectOutputDevice(named name: String?) {
+        guard player.selectOutputDevice(OutputDevice.resolve(named: name)) else { return }
+        selectedOutputDeviceName = name
+        PlaybackPrefs.saveOutputDeviceName(name)
+    }
+    #endif
 
     /// Keeps the queue topped up with songs the auto-DJ picks, while Auto Mix is on.
     func topUpAutoMixQueue() {

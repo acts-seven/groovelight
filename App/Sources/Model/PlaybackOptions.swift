@@ -14,20 +14,38 @@ enum PlaybackPrefs {
     static let bitPerfect = "player.bitPerfect"
     static let exclusive = "player.exclusive"
     static let readAhead = "player.readAhead"
+    static let outputDevice = "player.outputDevice"
+    static let initialOutputDevice = "Model 12"
 
     static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
-    static func register() {
-        UserDefaults.standard.register(defaults: [autoMix: false, tempoAnalysis: true, cueAtFirstKick: true,
-                                                  normalization: VolumeNormalization.off.rawValue, rate: 1.0,
-                                                  bitPerfect: false, exclusive: false, readAhead: false])
+    static func register(in defaults: UserDefaults = .standard) {
+        defaults.register(defaults: [autoMix: false, tempoAnalysis: true, cueAtFirstKick: true,
+                                     normalization: VolumeNormalization.off.rawValue, rate: 1.0,
+                                     bitPerfect: false, exclusive: false, readAhead: false,
+                                     outputDevice: initialOutputDevice])
+    }
+
+    /// The saved output name. An explicit empty string means System Default and overrides the registered Model 12.
+    static func selectedOutputDeviceName(in defaults: UserDefaults = .standard) -> String? {
+        let stored = defaults.string(forKey: outputDevice)
+        return stored?.isEmpty == false ? stored : nil
+    }
+
+    static func saveOutputDeviceName(_ name: String?, to defaults: UserDefaults = .standard) {
+        defaults.set(name ?? "", forKey: outputDevice)
     }
 
     /// Puts the saved preferences on the player.
-    @MainActor static func apply(to player: PlaybackController) {
-        let defaults = UserDefaults.standard
+    @MainActor static func apply(to player: PlaybackController, defaults: UserDefaults = .standard) {
+        #if os(macOS)
+        // Output first: bit-perfect captures the selected device's rate and volume when it is enabled below.
+        let outputReady = player.selectOutputDevice(OutputDevice.resolve(named: selectedOutputDeviceName(in: defaults)))
+        #else
+        let outputReady = true
+        #endif
         // Ignore old fade, phrase and filter settings. Normal playback always uses gapless handoff.
-        let wantsBitPerfect = defaults.bool(forKey: bitPerfect)
+        let wantsBitPerfect = outputReady && defaults.bool(forKey: bitPerfect)
         if wantsBitPerfect { player.isAutomixing = false }
         player.bitPerfect = wantsBitPerfect
         player.isAutomixing = !wantsBitPerfect && defaults.bool(forKey: autoMix)

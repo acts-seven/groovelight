@@ -42,13 +42,31 @@ struct PlaybackSettings: View {
             }
 
             Section {
+                Picker("Output device", selection: Binding(
+                    get: { model.outputSelectionName },
+                    set: { model.selectOutputDevice(named: $0.isEmpty ? nil : $0) }
+                )) {
+                    Text("System Default").tag("")
+                    ForEach(model.availableOutputDevices, id: \.id) { device in
+                        Text(device.name ?? "Output device").tag(device.name ?? "")
+                    }
+                }
+                .pickerStyle(.menu)
+                OutputStatusRow()
+            } header: {
+                Text("Output")
+            } footer: {
+                Text("Choose where nu-music plays. Model 12 is preferred on this Mac; if it is unavailable, playback follows System Default until you choose another device. This does not change the macOS system output.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
                 Toggle("Bit-perfect playback", isOn: Binding(
                     get: { model.player.bitPerfect },
                     set: model.setBitPerfect
                 ))
                 if bitPerfect {
                     Toggle("Exclusive access to the output device", isOn: $exclusive)
-                    OutputStatusRow()
                 }
             } header: {
                 Text("Bit-Perfect")
@@ -191,6 +209,7 @@ struct PlaybackSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { model.refreshOutputDevices() }
         .onChange(of: tempoAnalysis) { model.tempo.setEnabled(tempoAnalysis) }
         .onChange(of: cueAtFirstKick) { model.player.cueAtFirstKick = cueAtFirstKick }
         .onChange(of: normalization) {

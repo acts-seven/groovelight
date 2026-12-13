@@ -42,6 +42,22 @@ struct DashboardOutputCard: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
+                LabeledContent("Output device") {
+                    Menu {
+                        Button("System Default") { model.selectOutputDevice(named: nil) }
+                        ForEach(model.availableOutputDevices, id: \.id) { device in
+                            Button(device.name ?? "Output device") { model.selectOutputDevice(named: device.name) }
+                        }
+                    } label: {
+                        Label(model.outputSelectionLabel, systemImage: "speaker.wave.2")
+                            .font(.caption)
+                            .lineLimit(1)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Choose where nu-music plays")
+                    .accessibilityLabel("Output device")
+                }
                 HStack(spacing: 18) {
                     Toggle("Bit-perfect", isOn: Binding(get: { player.bitPerfect }, set: { model.setBitPerfect($0) }))
                         .toggleStyle(.switch)
@@ -62,6 +78,7 @@ struct DashboardOutputCard: View {
                 }
             }
         }
+        .onAppear { model.refreshOutputDevices() }
     }
 
     private func setExclusive(_ on: Bool) {

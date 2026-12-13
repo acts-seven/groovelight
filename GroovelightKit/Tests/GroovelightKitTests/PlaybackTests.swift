@@ -1156,6 +1156,82 @@ struct LoudnessTests {
 #if os(macOS)
 import CoreAudio
 
+@MainActor
+@Suite(.serialized)
+struct OutputDeviceTests {
+    @Test func enumeratesNamedCoreAudioOutputs() throws {
+        let outputs = OutputDevice.outputs
+        try #require(!outputs.isEmpty, "This Mac must expose at least one Core Audio output.")
+        #expect(Set(outputs.map(\.id)).count == outputs.count)
+        #expect(outputs.allSatisfy { $0.name?.isEmpty == false })
+        #expect(outputs.contains { $0.id == OutputDevice.systemDefault?.id })
+        #expect(Set(outputs.map(\.id)) == Set(coreAudioOutputIDs()))
+    }
+
+    /// Independent Core Audio query: the app must not filter any output (BlackHole included).
+    private func coreAudioOutputIDs() -> [AudioObjectID] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &devicesAddress, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &devicesAddress, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.filter { id in
+            var streamsAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamsSize: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(id, &streamsAddress, 0, nil, &streamsSize) == noErr && streamsSize > 0
+        }
+    }
+
+    @Test func resolvesTheExactPreferredNameWhenPresent() throws {
+        let preferred = try #require(OutputDevice.outputs.first)
+        #expect(OutputDevice.resolve(named: preferred.name) == preferred)
+        #expect(OutputDevice.resolve(named: preferred.name?.lowercased()) == OutputDevice.systemDefault)
+    }
+
+    @Test(.enabled(if: OutputDevice.outputs.contains { $0.name == "Model 12" }))
+    func resolvesModel12AsTheInitialPreferredOutput() throws {
+        let model12 = try #require(OutputDevice.outputs.first { $0.name == "Model 12" })
+        #expect(OutputDevice.resolve(named: "Model 12") == model12)
+    }
+
+    @Test func missingPreferredOutputFallsBackToTheSystemDefault() {
+        let missing = "nu-music missing output \(UUID().uuidString)"
+        #expect(OutputDevice.resolve(named: missing) == OutputDevice.systemDefault)
+        #expect(OutputDevice.resolve(named: nil) == OutputDevice.systemDefault)
+    }
+
+    @Test(.enabled(if: OutputDevice.outputs.count >= 2))
+    func selectingAnotherOutputRoutesBothDecksAndNilSelectsSystemDefault() throws {
+        let outputs = OutputDevice.outputs
+        let first = try #require(outputs.first)
+        let second = try #require(outputs.first { $0.id != first.id })
+        let systemDefaultID = OutputDevice.systemDefault?.id
+        let player = PlaybackController()
+        defer { player.releaseOutputDevice() }
+
+        // Explicit routing remains available to tests and other library callers.
+        try player.routeOutput(to: first)
+        #expect(player.outputDeviceIDs == [first.id, first.id])
+
+        #expect(player.selectOutputDevice(second))
+        #expect(player.outputDeviceIDs == [second.id, second.id])
+
+        #expect(player.selectOutputDevice(nil))
+        let defaultID = try #require(systemDefaultID)
+        #expect(player.outputDeviceIDs == [defaultID, defaultID])
+        #expect(OutputDevice.systemDefault?.id == systemDefaultID)
+    }
+}
+
 struct OutputFormatTests {
     private func format(_ channels: UInt32, _ rate: Double, _ bits: UInt32, float: Bool = false) -> AudioStreamBasicDescription {
         AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,

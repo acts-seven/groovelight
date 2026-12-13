@@ -247,6 +247,12 @@ targets:
       - App/Tests
       - App/Sources/Support/Theme.swift
       - App/Sources/Support/AppTheme.swift
+      - App/Sources/Model/PlaybackOptions.swift
+    dependencies:
+      - package: GroovelightKit
+        product: PlayerCore
+      - package: GroovelightKit
+        product: LibraryKit
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

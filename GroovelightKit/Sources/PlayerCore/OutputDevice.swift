@@ -20,6 +20,33 @@ public struct OutputDevice: Sendable, Equatable {
         return OutputDevice(id: id)
     }
 
+    /// Every Core Audio output, including software outputs such as BlackHole, in a stable name order.
+    public static var outputs: [OutputDevice] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var devicesAddress = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &devicesAddress, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &devicesAddress, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.filter { id in
+            var streamsAddress = address(kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
+            var streamsSize: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(id, &streamsAddress, 0, nil, &streamsSize) == noErr && streamsSize > 0
+        }
+        .map(OutputDevice.init)
+        .sorted {
+            let left = $0.name ?? "", right = $1.name ?? ""
+            if left == right { return $0.id < $1.id }
+            return left.localizedStandardCompare(right) == .orderedAscending
+        }
+    }
+
+    /// The exact named output when it is connected; otherwise the system default.
+    public static func resolve(named name: String?) -> OutputDevice? {
+        guard let name, !name.isEmpty else { return systemDefault }
+        return outputs.first(where: { $0.name == name }) ?? systemDefault
+    }
+
     public var name: String? {
         var name: Unmanaged<CFString>?
         guard Self.getProperty(id, kAudioObjectPropertyName, &name), let name else { return nil }

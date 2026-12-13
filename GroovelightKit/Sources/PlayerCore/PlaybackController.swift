@@ -151,6 +151,8 @@ public final class PlaybackController {
     @ObservationIgnored private var isSyncingDeviceVolume = false
     /// The device's rate before bit-perfect mode changed it, put back when the mode is turned off.
     @ObservationIgnored private var originalDeviceRate: Double?
+    /// The device bit-perfect mode captured, kept for startup-order diagnostics.
+    @ObservationIgnored private var bitPerfectRateDevice: OutputDevice?
     /// The exact device and volume from before bit-perfect mode, restored through that device on exit.
     @ObservationIgnored private var originalDeviceVolume: (device: OutputDevice, volume: Float)?
 
@@ -542,6 +544,37 @@ public final class PlaybackController {
     func routeOutput(to device: OutputDevice) throws {
         for deck in decks { try deck.player.setOutputDeviceID(device.id) }
     }
+
+    /// Routes both decks to `device`, or to the current system default when nil. Returns false and reports a clear
+    /// output failure when no default exists or Core Audio rejects the change.
+    @discardableResult
+    public func selectOutputDevice(_ device: OutputDevice?) -> Bool {
+        guard let destination = device ?? OutputDevice.systemDefault else {
+            let message = "Couldn’t select an output device because macOS has no default output."
+            lastError = message
+            onOutputFailed?(message)
+            return false
+        }
+        if outputDeviceIDs.allSatisfy({ $0 == destination.id }) {
+            updateOutputStatus()
+            return true
+        }
+        do {
+            try routeOutput(to: destination)
+            updateOutputStatus()
+            return true
+        } catch {
+            let message = "Couldn’t route playback to \(destination.name ?? "the selected output device"). \(error.localizedDescription)"
+            lastError = message
+            onOutputFailed?(message)
+            return false
+        }
+    }
+
+    /// The Core Audio object routed to each deck, for diagnostics and routing tests.
+    var outputDeviceIDs: [AudioObjectID] { decks.map { $0.player.outputDeviceID } }
+    /// The device whose rate/volume bit-perfect mode captured, for startup-order tests.
+    var bitPerfectOriginalDeviceID: AudioObjectID? { originalDeviceVolume?.device.id ?? bitPerfectRateDevice?.id }
     #endif
 
     public func playNext(_ items: [PlayableItem]) {
@@ -1448,6 +1481,7 @@ public final class PlaybackController {
         originalDeviceVolume = nil
         completeFade()
         if bitPerfect {
+            bitPerfectRateDevice = device
             originalDeviceRate = device?.sampleRate
             // Follow the device's volume only when it actually exposes a volume control.
             if let device, let deviceVolume = device.volume {
@@ -1468,6 +1502,7 @@ public final class PlaybackController {
                 #endif
             }
             originalDeviceRate = nil
+            bitPerfectRateDevice = nil
         }
         applyVolumes()
         updateExclusiveAccess()

@@ -968,7 +968,7 @@ enum DebugTour {
                     PlaybackPrefs.apply(to: model.player)
                     model.setRate(1.25)
                     model.sleepTimer.start(.minutes(45))
-                    window.contentView = NSHostingView(rootView: PlaybackSettings().environment(model).tint(.brand))
+                    window.contentView = NSHostingView(rootView: PlaybackSettings().environment(model).environment(model.themes).tint(.brand))
                 } else if hold == "devices-settings" {
                     window.contentView = NSHostingView(rootView: DevicesSettings().environment(model).tint(.brand))
                 } else if hold == "library-settings" {

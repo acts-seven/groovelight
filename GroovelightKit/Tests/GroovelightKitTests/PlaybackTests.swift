@@ -910,6 +910,52 @@ struct PlaybackTests {
         #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - 0.2) < 0.001)
         #expect(OutputDevice.systemDefault?.id == systemDefaultID)
     }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"] != nil
+        && ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT_ALT"] != nil), .timeLimit(.minutes(1)))
+    func pyroBitPerfectRestoresOriginalDeviceVolumeAfterOutputChange() throws {
+        let originalRawID = try #require(ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"])
+        let replacementRawID = try #require(ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT_ALT"])
+        let original = OutputDevice(id: try #require(UInt32(originalRawID)))
+        let replacement = OutputDevice(id: try #require(UInt32(replacementRawID)))
+        try #require(original.id != replacement.id, "The two output devices must be different.")
+        try #require(original.name == "BlackHole 2ch", "NU_PYRO_OUTPUT must name BlackHole 2ch.")
+        try #require(replacement.name == "Mac mini Speakers", "NU_PYRO_OUTPUT_ALT must name Mac mini Speakers.")
+        let savedOriginalVolume = try #require(original.volume, "BlackHole 2ch must expose a volume control.")
+        let savedReplacementVolume = try #require(replacement.volume, "Mac mini Speakers must expose a volume control.")
+        let systemDefaultID = OutputDevice.systemDefault?.id
+        defer {
+            original.setVolume(savedOriginalVolume)
+            replacement.setVolume(savedReplacementVolume)
+        }
+
+        // Distinct known levels make it obvious which device receives the restoration write.
+        original.setVolume(0.9)
+        replacement.setVolume(0.4)
+        let player = PlaybackController()
+        try player.routeOutput(to: original)
+        defer {
+            player.stop()
+            player.bitPerfect = false
+        }
+
+        player.volume = 0.35
+        player.bitPerfect = true
+        player.volume = 0.2
+        #expect(abs(Double(original.volume ?? -1) - 0.2) < 0.001)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - 1) < 0.001)
+
+        try player.routeOutput(to: replacement)
+        #expect(player.outputDeviceName == replacement.name)
+        #expect(abs(Double(replacement.volume ?? -1) - 0.4) < 0.001)
+
+        player.bitPerfect = false
+        #expect(abs(Double(original.volume ?? -1) - 0.9) < 0.001)
+        #expect(abs(Double(replacement.volume ?? -1) - 0.4) < 0.001)
+        #expect(player.volume == 0.2)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - 0.2) < 0.001)
+        #expect(OutputDevice.systemDefault?.id == systemDefaultID)
+    }
     #endif
 
     /// The position follows what is heard: it trails the rendered audio by the chain's delay (the speed node holds back

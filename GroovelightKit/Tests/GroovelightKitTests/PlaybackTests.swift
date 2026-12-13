@@ -824,9 +824,11 @@ struct PlaybackTests {
         player.volume = 0
         player.equalizerEnabled = true
         player.crossfadeDuration = 3
+        let chosenVolume = player.volume
         player.bitPerfect = true
         defer { player.stop(); player.bitPerfect = false }
-        #expect(player.volume == (device.volume ?? player.volume), "the slider shows the device volume")
+        #expect(player.volume == (device.volume ?? chosenVolume),
+                 "the slider shows the device volume when available, otherwise keeps the app volume")
 
         func wait(upTo seconds: Double, until condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(seconds)
@@ -851,6 +853,30 @@ struct PlaybackTests {
         try await wait(upTo: 3) { abs(device.sampleRate - original) < 1 }
         #expect(abs(device.sampleRate - original) < 1, "the device goes back to \(original) Hz")
         #expect(OutputDevice.systemDefault?.hogOwner != ProcessInfo.processInfo.processIdentifier)
+    }
+
+    @Test func bitPerfectFallsBackToDeckVolumeWhenDeviceHasNoVolumeControl() {
+        guard OutputDevice.systemDefault?.volume == nil else { return }
+        let player = PlaybackController()
+        let restoredVolume = player.volume
+        defer {
+            player.stop()
+            player.bitPerfect = false
+            player.volume = restoredVolume
+        }
+
+        player.bitPerfect = true
+        player.volume = 0.35
+        #expect(player.volume == 0.35)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - 0.35) < 0.001)
+
+        player.volume = 0
+        #expect(player.volume == 0)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex])) < 0.001)
+
+        player.volume = restoredVolume
+        #expect(player.volume == restoredVolume)
+        #expect(abs(Double(player.deckOutputVolumes[player.activeDeckIndex]) - Double(restoredVolume)) < 0.001)
     }
 
     /// The position follows what is heard: it trails the rendered audio by the chain's delay (the speed node holds back

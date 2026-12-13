@@ -54,7 +54,7 @@ struct PlaybackSettings: View {
                 Text("Bit-Perfect")
             } footer: {
                 Text(bitPerfect
-                     ? "The output device follows each song’s sample rate. Auto Mix, the equalizer, Sound Check and speed controls are off. The volume slider controls the device."
+                     ? "The output device follows each song’s native sample rate. Auto Mix, the equalizer, Sound Check and speed controls are off. Volume uses the device control when available, otherwise a digital fallback."
                      : "Play at each song’s original sample rate. Turning this on switches off Auto Mix.")
                     .foregroundStyle(.secondary)
             }
@@ -220,7 +220,7 @@ struct OutputStatusRow: View {
                     .foregroundStyle(.secondary)
             }
             if model.player.current != nil {
-                Text(output.isBitPerfect ? "Bit-perfect: the song reaches the device untouched." : output.notes.joined(separator: " "))
+                Text(output.isBitPerfect ? "Bit-perfect: native sample rate. Volume uses the device control when available, otherwise a digital fallback." : output.notes.joined(separator: " "))
                     .font(.caption)
                     .foregroundStyle(output.isBitPerfect ? Color.green : .orange)
                     .fixedSize(horizontal: false, vertical: true)

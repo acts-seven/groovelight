@@ -78,14 +78,14 @@ public struct MixDisplay: Sendable, Equatable {
     public var progress: Double { progress(elapsed: Date.now.timeIntervalSince(startedAt)) }
 }
 
-/// Where the sound goes and whether it gets there untouched (bit-perfect).
+/// Where the sound goes and whether it plays at the file's native sample rate (bit-perfect).
 public struct OutputStatus: Equatable, Sendable {
     public var deviceName: String?
     public var deviceRate: Double = 0
     public var deviceBitDepth: Int?
     public var fileRate: Double?
     public var fileBitDepth: Int?
-    /// Bit-perfect mode is on and nothing changes the samples on the way: same rate, deep enough format, no processing.
+    /// Bit-perfect mode is on: native rate and format, with volume on the device or a digital fallback.
     public var isBitPerfect = false
     /// Why the current song is not played bit-perfect (empty when it is, or when the mode is off).
     public var notes: [String] = []
@@ -123,18 +123,17 @@ public final class PlaybackController {
 
     public var volume: Float = 0.8 {
         didSet {
-            if bitPerfect {
-                // The samples stay untouched: the device's own volume changes instead (when it has one).
+            // Use the device's volume only when bit-perfect output exposes a volume control.
+            if usesDeviceVolume {
                 if !isSyncingDeviceVolume { device?.setVolume(volume) }
-            } else {
-                applyVolumes()
             }
+            applyVolumes()
             onVolumeChanged?(volume)
         }
     }
 
-    /// Bit-perfect playback: the output device follows each song's sample rate and nothing in the app changes the
-    /// samples (EQ, speed, normalization and crossfade are bypassed; the volume slider moves the device's volume).
+    /// Bit-perfect playback: the output device follows each song's native sample rate and processing is bypassed.
+    /// Volume uses the device when it has a control, otherwise the deck mixers provide a digital fallback.
     public var bitPerfect = false {
         didSet {
             guard bitPerfect != oldValue else { return }
@@ -256,6 +255,9 @@ public final class PlaybackController {
     /// The audio session's route ([OutputDevice] on iOS).
     private var device: OutputDevice? { OutputDevice.current }
     #endif
+
+    /// Whether bit-perfect volume belongs on the device rather than in the deck mixers.
+    private var usesDeviceVolume: Bool { bitPerfect && device?.volume != nil }
 
     /// Called when the volume changes (to remember it across launches).
     @ObservationIgnored public var onVolumeChanged: ((Float) -> Void)?
@@ -855,10 +857,11 @@ public final class PlaybackController {
     /// deck silent, and both on equal-power curves while a mix runs. Every volume change comes through
     /// here, and the ticker re-checks it, so no path can leave the output at a stale level.
     private func applyVolumes() {
-        guard !bitPerfect else { return }
+        // A device-controlled bit-perfect output keeps the decks at unity; otherwise volume is digital.
+        let level = usesDeviceVolume ? 1 : volume
         let gains = crossfadeCurve.gains(at: crossfader)
-        decks[0].player.mainMixerNode.outputVolume = volume * gains.outgoing
-        decks[1].player.mainMixerNode.outputVolume = volume * gains.incoming
+        decks[0].player.mainMixerNode.outputVolume = level * gains.outgoing
+        decks[1].player.mainMixerNode.outputVolume = level * gains.incoming
     }
 
     /// The output level of each deck, for tests and diagnostics.
@@ -1439,15 +1442,13 @@ public final class PlaybackController {
         completeFade()
         if bitPerfect {
             originalDeviceRate = device?.sampleRate
-            deck.player.mainMixerNode.outputVolume = 1
-            // The slider now shows the device's volume.
+            // Follow the device's volume only when it actually exposes a volume control.
             if let deviceVolume = device?.volume {
                 isSyncingDeviceVolume = true
                 volume = deviceVolume
                 isSyncingDeviceVolume = false
             }
         } else {
-            deck.player.mainMixerNode.outputVolume = volume
             if let original = originalDeviceRate, let device {
                 #if os(macOS)
                 scheduleDeviceChange {
@@ -1460,6 +1461,7 @@ public final class PlaybackController {
             }
             originalDeviceRate = nil
         }
+        applyVolumes()
         updateExclusiveAccess()
         refreshEnqueuedNext(force: true)
         // A song playing now moves to its own rate (or back) right away.

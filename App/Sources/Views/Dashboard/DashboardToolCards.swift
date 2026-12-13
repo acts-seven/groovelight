@@ -25,7 +25,7 @@ struct DashboardBeatToolsCard: View {
     }
 }
 
-/// OUTPUT: where the sound goes, and whether it gets there untouched.
+/// OUTPUT: where the sound goes, and whether it plays at the file's native sample rate.
 struct DashboardOutputCard: View {
     @Environment(AppModel.self) private var model
 
@@ -45,7 +45,7 @@ struct DashboardOutputCard: View {
                 HStack(spacing: 18) {
                     Toggle("Bit-perfect", isOn: Binding(get: { player.bitPerfect }, set: { model.setBitPerfect($0) }))
                         .toggleStyle(.switch)
-                        .help("Plays songs exactly as they are in the files: the output device follows each song's sample rate.")
+                        .help("Plays songs at their native sample rate: the output device follows each song's rate. Volume uses the device control when available, otherwise a digital fallback.")
                     Toggle("Exclusive", isOn: Binding(get: { player.exclusiveAccess }, set: setExclusive))
                         .toggleStyle(.switch)
                         .disabled(!player.bitPerfect)
@@ -56,7 +56,7 @@ struct DashboardOutputCard: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else if output.isBitPerfect {
-                    Text("Bit-perfect: the song reaches the device untouched.")
+                    Text("Bit-perfect: native sample rate. Volume uses the device control when available, otherwise a digital fallback.")
                         .font(.caption)
                         .foregroundStyle(.green)
                 }

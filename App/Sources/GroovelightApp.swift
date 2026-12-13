@@ -9,11 +9,7 @@ struct GroovelightApp: App {
     @State private var model: AppModel
 
     init() {
-        let model = AppModel()
-        // AppModel's init applies the saved playback settings (PlaybackPrefs.apply). Automix is a switch on the
-        // player itself, so it is restored from the same stored preference here.
-        model.player.isAutomixing = UserDefaults.standard.bool(forKey: PlaybackPrefs.autoMix)
-        _model = State(initialValue: model)
+        _model = State(initialValue: AppModel())
     }
 
     var body: some Scene {
@@ -215,10 +211,10 @@ struct PlayerCommands: Commands {
                 }
             }
             .disabled(model.player.bitPerfect)
-            Toggle("Bit-Perfect Playback", isOn: Binding(get: { model.player.bitPerfect }, set: { on in
-                model.player.bitPerfect = on
-                UserDefaults.standard.set(on, forKey: PlaybackPrefs.bitPerfect)
-            }))
+            Toggle("Bit-Perfect Playback", isOn: Binding(
+                get: { model.player.bitPerfect },
+                set: model.setBitPerfect
+            ))
             Picker("Sleep Timer", selection: Binding(get: { model.sleepTimer.mode }, set: { mode in
                 if let mode { model.sleepTimer.start(mode) } else { model.sleepTimer.cancel() }
             })) {
@@ -237,14 +233,11 @@ struct PlayerCommands: Commands {
             Button("Go to Current Song") { model.goToCurrentSong() }
                 .shortcut(.goToCurrentSong, shortcuts)
                 .disabled(model.player.current == nil)
-            Button("Mix to Next Now") { model.player.mixNextNow() }
-                .shortcut(.mixNow, shortcuts)
-                .disabled(model.player.current == nil || model.player.queue.upcoming.first == nil)
-            Button(model.player.isAutomixing ? "Stop Automix" : "Start Automix") {
-                model.setAutoMix(!model.player.isAutomixing)
-            }
-            Button("Start Auto Mix Queue from Current Song") { model.startAutoMixQueueFromCurrentSong() }
-                .disabled(model.player.current == nil)
+            Toggle("Auto Mix", isOn: Binding(
+                get: { model.player.isAutomixing },
+                set: model.setAutoMix
+            ))
+            .shortcut(.autoMix, shortcuts)
         }
         CommandGroup(after: .sidebar) {
             Divider()

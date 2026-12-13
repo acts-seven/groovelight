@@ -386,9 +386,36 @@ public actor LibraryScanner {
                 INSERT INTO track (\(columns.joined(separator: ", ")))
                 VALUES (\(columns.map { ":" + $0 }.joined(separator: ", ")))
                 """)
-            let updated = columns.filter { $0 != "id" }
+            // An artwork refresh or file move must not erase a measured grid. Evaluate
+            // against the current row so a concurrent manual edit is preserved as well.
+            let gridColumns: Set<String> = ["bpm", "bpmExact", "beatPhase", "beatsPerBar", "barsPerPhrase",
+                "tempoCheckedAt", "tempoAnalysisVersion", "tempoFailedAt", "phraseCheckedAt", "firstKickAt",
+                "lastKickAt", "openingVerifications", "beatConfidence", "downbeatConfidence", "phraseStartBar", "gridLocked",
+                "gridStability", "keyTonic", "keyMinor"]
+            let sameRegion = ["startTime", "endTime"].map {
+                "\($0) IS " + (columnSet.contains($0) ? ":\($0)" : "NULL")
+            }.joined(separator: " AND ")
+            let keepGrid = """
+                (gridLocked = 1 OR (tempoCheckedAt IS NOT NULL AND fileSize = :fileSize
+                 AND modifiedAt = :modifiedAt AND \(sameRegion)))
+                """
+            // Bookkeeping timestamps are database-only; optional fields such as a
+            // CUE end can also be absent from every encoded row in this batch.
+            let updateColumns = columnSet.union(gridColumns).union(["startTime", "endTime"]).subtracting(["id"]).sorted()
+            let assignments = updateColumns.map { column in
+                let scanned = columnSet.contains(column) ? ":\(column)" : "NULL"
+                if column == "openingVerifications" {
+                    // Manual grid coordinates survive a source replacement; measurements
+                    // of the old PCM cannot certify the replacement.
+                    return "openingVerifications = CASE WHEN fileSize = :fileSize AND modifiedAt = :modifiedAt AND \(sameRegion) THEN openingVerifications ELSE NULL END"
+                }
+                if gridColumns.contains(column) {
+                    return "\(column) = CASE WHEN \(keepGrid) THEN \(column) ELSE \(scanned) END"
+                }
+                return "\(column) = \(scanned)"
+            }
             let update = try db.makeStatement(sql: """
-                UPDATE track SET \(updated.map { "\($0) = :\($0)" }.joined(separator: ", ")) WHERE id = :id
+                UPDATE track SET \(assignments.joined(separator: ", ")) WHERE id = :id
                 """)
             var albumKeys = Set<String>()
             for var track in tracks {
@@ -411,7 +438,6 @@ public actor LibraryScanner {
     /// Audio files and cue sheets under a folder.
     private static func enumerateFiles(in root: URL, onProgress: (@Sendable (Int) -> Void)? = nil) -> (audio: [FileInfo], cues: [FileInfo]) {
         let extensions = TagReader.supportedExtensions
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         var audio: [FileInfo] = []
         var cues: [FileInfo] = []
         // FastFileWalker reads a whole directory chunk per syscall, which matters on slow USB drives.

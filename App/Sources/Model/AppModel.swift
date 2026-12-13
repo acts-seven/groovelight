@@ -12,7 +12,7 @@ enum SidebarItem: Hashable {
     case search
     /// Picks of the day and the listening dashboard.
     case home
-    /// Everything about playing music on one screen: decks, crossfader, Auto Mix, queue, output, library.
+    /// Everything about playing music on one screen: waveforms, Auto Mix, queue, output, library.
     case dashboard
     case recentlyAdded
     case artists
@@ -34,8 +34,8 @@ enum SidebarItem: Hashable {
 @Observable
 final class AppModel {
     let database: LibraryDatabase
-    /// Mirrors favourites to Music.app, so they still reach the iPhone.
-    let appleMusic: AppleMusicBridge
+    /// Writes loved songs back to Music, so favourites reach the iPhone.
+    let appleMusicMirror: AppleMusicMirror
     /// Reads favourites out of Music / iTunes XML exports.
     let xmlImporter = AppleMusicXMLImporter()
     let artwork: ArtworkCache
@@ -179,10 +179,10 @@ final class AppModel {
         do {
             database = try LibraryDatabase(url: support.appendingPathComponent("Library.sqlite"))
             artwork = try ArtworkCache(directory: support.appendingPathComponent("Artwork", isDirectory: true))
+            appleMusicMirror = AppleMusicMirror(database: database)
         } catch {
             fatalError("Could not open the library database: \(error)")
         }
-        appleMusic = AppleMusicBridge(database: database)
         scanner = LibraryScanner(database: database, artwork: artwork)
         equalizer = EqualizerStore(player: player)
         // The volume of the last session.
@@ -213,6 +213,13 @@ final class AppModel {
         }
         // A song whose file is gone: its folder is checked, so the library catches up with what moved or was deleted.
         player.onItemFailed = { [weak self] item in self?.sync.checkFolder(of: item.url) }
+        player.onOutputFailed = { [weak self] message in
+            // A table selection can start playback. Let its delegate return before presenting an alert.
+            DispatchQueue.main.async {
+                guard let self, self.player.lastError == message else { return }
+                self.errorMessage = message
+            }
+        }
         nowPlaying.attach(to: player)
         ArtworkLoader.shared.cache = artwork
 
@@ -239,7 +246,7 @@ final class AppModel {
         }
         // -GLMirrorFavorites: copy the library's loved songs back to Music.app.
         if CommandLine.arguments.contains("-GLMirrorFavorites") {
-            Task { await self.appleMusic.mirrorAllFavorites() }
+            Task { await self.appleMusicMirror.mirrorFavorites() }
         }
 #endif
 
@@ -250,6 +257,11 @@ final class AppModel {
         loudness.isPlaying = { [weak self] in self?.player.state == .playing }
         tempo = TempoStore(database: database)
         tempo.isPlaying = { [weak self] in self?.player.state == .playing }
+        tempo.onSavedAnalysis = { [weak self] id in
+            guard let self, player.queue.items.contains(where: { $0.id == id }) else { return }
+            do { try refreshPlaybackAnalysis(trackID: id) }
+            catch { NSLog("Groovelight: unable to update a queued grid: %@", error.localizedDescription) }
+        }
         PlaybackPrefs.register()
         PlaybackPrefs.apply(to: player)
         loudness.setEnabled(player.normalization != .off)
@@ -264,6 +276,7 @@ final class AppModel {
             MainActor.assumeIsolated { AppTheme.current.apply() }
         }
         restoreQueue()
+        watchMixGridDemand()
         startSavingQueue()
         control = ControlService(model: self)
         control.start()
@@ -386,11 +399,38 @@ final class AppModel {
 
     /// The queue and song of the last session, paused where it was (Play resumes there).
     private func restoreQueue() {
-        guard let data = UserDefaults.standard.data(forKey: Self.queueKey),
-              let snapshot = try? JSONDecoder().decode(PlayQueue.Snapshot.self, from: data) else { return }
-        let tracks = (try? database.writer.read { db in try Track.fetchAll(db, keys: Array(Set(snapshot.itemIds))) }) ?? []
-        let items = Dictionary(tracks.compactMap { track in track.id.map { ($0, playableItem(for: track)) } }, uniquingKeysWith: { first, _ in first })
-        player.restore(snapshot, items: items, position: UserDefaults.standard.double(forKey: Self.positionKey))
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: Self.queueKey) else { return }
+        let position = defaults.object(forKey: Self.positionKey) as? Double
+        let revision = player.queue.snapshotRevision
+        player.beginQueueRestore()
+        Task { [weak self, database, artwork] in
+            do {
+                let (prepared, unchanged, sameSong) = try await database.writer.read { db in
+                    let snapshot = try JSONDecoder().decode(PlayQueue.Snapshot.self, from: data)
+                    let ids = Set(snapshot.itemIds)
+                    var items: [Int64: PlayableItem] = [:]
+                    items.reserveCapacity(ids.count)
+                    let cursor = try Track.fetchCursor(db, keys: ids)
+                    while let track = try cursor.next() {
+                        if let id = track.id { items[id] = Self.makePlayable(track, artwork: artwork) }
+                    }
+                    var queue = PlayQueue()
+                    queue.restore(snapshot, items: items)
+                    let unchanged = queue.items.count == snapshot.itemIds.count && queue.currentIndex == snapshot.currentIndex
+                    let savedID = snapshot.currentIndex.flatMap { snapshot.itemIds.indices.contains($0) ? snapshot.itemIds[$0] : nil }
+                    return (queue, unchanged, savedID == queue.current?.id)
+                }
+                guard let self, player.queue.snapshotRevision == revision, player.current == nil else { return }
+                savedPosition = position
+                // A restore that dropped missing tracks needs one save to repair the persisted order.
+                savedQueueRevision = unchanged ? prepared.snapshotRevision : nil
+                player.finishQueueRestore(prepared, position: sameSong ? position : nil)
+            } catch {
+                self?.player.finishQueueRestore(nil)
+                NSLog("nu-music: could not restore the saved queue: %@", error.localizedDescription)
+            }
+        }
     }
 
     /// Saves the queue when it changes and the position every few seconds, and once more when the app quits.
@@ -410,30 +450,44 @@ final class AppModel {
         }
     }
 
-    @ObservationIgnored private var savedQueue: PlayQueue.Snapshot?
+    /// Nil until a successful restore or save. An empty player after a read error must not erase the last session.
+    @ObservationIgnored private var savedQueueRevision: UInt64?
+    @ObservationIgnored private var savedPosition: TimeInterval?
 
     func saveQueue() {
         let defaults = UserDefaults.standard
         let queue = player.queue
-        guard queue.current != nil else {
-            if savedQueue != nil || defaults.data(forKey: Self.queueKey) != nil {
-                defaults.removeObject(forKey: Self.queueKey)
-                defaults.removeObject(forKey: Self.positionKey)
-                savedQueue = nil
-            }
+        guard queue.currentIndex != nil else {
+            guard savedQueueRevision != nil else { return }
+            defaults.removeObject(forKey: Self.queueKey)
+            defaults.removeObject(forKey: Self.positionKey)
+            savedQueueRevision = nil
+            savedPosition = nil
             return
         }
-        let snapshot = queue.snapshot
-        if snapshot != savedQueue, let data = try? JSONEncoder().encode(snapshot) {
-            defaults.set(data, forKey: Self.queueKey)
-            savedQueue = snapshot
+        if queue.snapshotRevision != savedQueueRevision {
+            do {
+                let data = try JSONEncoder().encode(queue.snapshot)
+                defaults.set(data, forKey: Self.queueKey)
+                savedQueueRevision = queue.snapshotRevision
+            } catch {
+                NSLog("nu-music: could not save the queue: %@", error.localizedDescription)
+                return
+            }
         }
-        defaults.set(player.currentTime, forKey: Self.positionKey)
+        if player.currentTime != savedPosition {
+            defaults.set(player.currentTime, forKey: Self.positionKey)
+            savedPosition = player.currentTime
+        }
     }
 
     // MARK: - Playback
 
     func playableItem(for track: Track) -> PlayableItem {
+        Self.makePlayable(track, artwork: artwork)
+    }
+
+    nonisolated private static func makePlayable(_ track: Track, artwork: ArtworkCache) -> PlayableItem {
         PlayableItem(id: track.id ?? 0, url: track.url, title: track.title, artist: track.displayArtist,
                      album: track.displayAlbum, duration: track.duration,
                      artworkURL: track.artworkHash.map { artwork.url(for: $0, size: .large) },
@@ -445,11 +499,16 @@ final class AppModel {
                      albumGain: track.replayGainAlbumGain, bitDepth: track.bitDepth,
                      bpm: track.bpmExact ?? track.bpm.map(Double.init),
                      beatPhase: track.beatPhase, beatsPerBar: track.beatsPerBar, barsPerPhrase: track.barsPerPhrase,
-                     firstKick: track.firstKickAt,
+                     // Legacy rows have a cue from the old detector but no attack provenance.
+                     firstKick: track.gridStability == nil ? nil : track.firstKickAt,
+                     lastKick: track.gridStability == nil ? nil : track.lastKickAt, beatConfidence: track.beatConfidence,
+                     downbeatConfidence: track.downbeatConfidence, gridStability: track.gridStability,
+                     phraseStartBar: track.phraseStartBar, gridLocked: track.gridLocked,
+                     openingVerifications: track.openingVerifications,
                      musicalKey: track.keyTonic.map { MusicalKey(tonic: $0, isMinor: track.keyMinor ?? false) })
     }
 
-    func play(_ tracks: [Track], startAt index: Int = 0, shuffle: Bool = false, position: TimeInterval = 0) {
+    func play(_ tracks: [Track], startAt index: Int = 0, shuffle: Bool = false, position: TimeInterval? = nil) {
         guard !tracks.isEmpty else { return }
         player.play(tracks.map(playableItem), startAt: index, shuffle: shuffle, position: position)
     }
@@ -477,22 +536,36 @@ final class AppModel {
     /// Songs the auto-DJ has played, so it does not loop them.
     @ObservationIgnored private var autoMixPlayed: [Int64] = []
     @ObservationIgnored private var autoMixTask: Task<Void, Never>?
-
-    /// Starts an auto mix from these songs: plays them, clears what was waiting, and lets the auto-DJ
-    /// build the rest of the queue from the one playing.
-    func startAutoMixQueue(from tracks: [Track]) {
-        guard !tracks.isEmpty else { return }
-        player.play(tracks.map(playableItem))
-        player.clearUpNext()
-        setAutoMix(true)
+    @ObservationIgnored private var autoMixRefillPending = false
+    @ObservationIgnored private lazy var legacyMixGrids = LegacyMixGrids(database: database) { [weak self] track in
+        guard let self, player.isAutomixing else { return }
+        applyPlaybackAnalysis(track)
     }
 
-    /// The same from the song playing now: what is waiting is cleared and the auto-DJ fills the queue again.
-    func startAutoMixQueueFromCurrentSong() {
-        guard player.queue.current != nil else { return }
-        player.clearUpNext()
-        setAutoMix(true)
+    private func applyPlaybackAnalysis(_ track: Track) {
+        let item = playableItem(for: track)
+        let gainedTempo = player.current?.id == item.id && (player.current?.bpm ?? 0) <= 0 && (item.bpm ?? 0) > 0
+        player.updateAnalysis(from: item)
+        // A single unmeasured song may have exhausted its first recommendation lookup.
+        if gainedTempo { topUpAutoMixQueue() }
     }
+
+    /// Follow the actual current and next items, including shuffle, removals and keyboard navigation.
+    private func watchMixGridDemand() {
+        let ids = withObservationTracking {
+            guard player.isAutomixing, player.beatmatchEnabled, !player.bitPerfect, !tempo.isPaused,
+                  player.state == .playing else { return [Int64]() }
+            // Validate the incoming track first. Only these two IDs are eligible, even with a long queue.
+            return [player.queue.nextForAutoAdvance, player.queue.current].compactMap { item in
+                guard let item else { return nil }
+                return item.id
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.watchMixGridDemand() }
+        }
+        legacyMixGrids.update(ids)
+    }
+
 
     /// Puts a song back in the analysis backlog and measures it next.
     func remeasure(_ track: Track) {
@@ -505,68 +578,80 @@ final class AppModel {
 
     /// Turns Auto Mix on or off and remembers it; coming on fills the queue with songs the auto-DJ picks.
     func setAutoMix(_ on: Bool) {
-        if on, player.bitPerfect {
-            // A mix changes the samples (pitch and fades), so bit-perfect has to go.
-            player.bitPerfect = false
-            UserDefaults.standard.set(false, forKey: PlaybackPrefs.bitPerfect)
-        }
-        player.isAutomixing = on
+        if on, player.bitPerfect { setBitPerfect(false) }
         UserDefaults.standard.set(on, forKey: PlaybackPrefs.autoMix)
+        player.isAutomixing = on
         if on {
-            // Establish the master tempo from the current song so the set holds one speed.
-            if let current = player.queue.current, let bpm = current.bpm, bpm > 0 {
-                player.setMasterTempo(bpm)
-            }
-            // Auto Mix is "long overlaps, tempo matched, bass swapped": apply the saved mix settings now, not at the
-            // next launch (turning it on from the menu or the bar used to leave beatmatching off).
-            PlaybackPrefs.apply(to: player)
             topUpAutoMixQueue()
+        } else {
+            autoMixRefillPending = false
+            autoMixTask?.cancel()
         }
+    }
+
+    func setBitPerfect(_ on: Bool) {
+        if on { setAutoMix(false) }
+        UserDefaults.standard.set(on, forKey: PlaybackPrefs.bitPerfect)
+        player.bitPerfect = on
     }
 
     /// Keeps the queue topped up with songs the auto-DJ picks, while Auto Mix is on.
     func topUpAutoMixQueue() {
-        guard player.isAutomixing, player.state != .stopped, autoMixTask == nil else { return }
+        guard player.isAutomixing, player.state != .stopped else { return }
+        // A song can start during a database read. The stale pick will be discarded,
+        // so remember to fill against the latest queue after the read finishes.
+        guard autoMixTask == nil else {
+            autoMixRefillPending = true
+            return
+        }
         autoMixTask = Task { [weak self] in
-            await self?.fillAutoMixQueue()
-            self?.autoMixTask = nil
+            guard let self else { return }
+            await fillAutoMixQueue()
+            autoMixTask = nil
+            if autoMixRefillPending {
+                autoMixRefillPending = false
+                topUpAutoMixQueue()
+            }
         }
     }
 
     private func fillAutoMixQueue() async {
         for _ in 0..<8 {
             let waiting = player.queue.items.count - ((player.queue.currentIndex ?? -1) + 1)
-            guard player.isAutomixing, player.state != .stopped, waiting < Self.autoMixKeepAhead else { return }
+            guard !Task.isCancelled, player.isAutomixing, player.state != .stopped, waiting < Self.autoMixKeepAhead else { return }
             guard await pickNextForAutoMix() else { return }
         }
     }
 
     /// Picks one song that is a small step from the one playing and queues it. False when nothing fits.
     private func pickNextForAutoMix() async -> Bool {
+        let revision = player.queue.snapshotRevision
         guard let current = player.queue.current,
-              let row = try? await database.writer.read({ db in try Track.fetchOne(db, key: current.id) }) else { return false }
+              let row = try? await database.writer.read({ db in try Track.fetchOne(db, key: current.id) }),
+              !Task.isCancelled, player.queue.snapshotRevision == revision else { return false }
         let now = Date.now
         if let genre = row.genre, !genre.isEmpty, autoMixGenres.last != genre {
             autoMixGenres.append(genre)
             if autoMixGenres.count > 4 { autoMixGenres.removeFirst() }
         }
-        // With Auto Mix the set holds one tempo, so the next song is picked against the tempo the song
-        // playing is really at, not the one written in its tags.
-        let playingAt = (row.bpmExact ?? row.bpm.map(Double.init) ?? current.bpm ?? 0) * player.currentDeckRate
+        // Pick against the current audible speed, including any temporary tempo match.
+        let playingAt = (current.bpm ?? row.bpmExact ?? row.bpm.map(Double.init) ?? 0) * player.currentDeckRate
         let currentCandidate = AutoMixCandidate(id: current.id,
                                                 bpm: playingAt,
                                                 key: current.musicalKey, genre: row.genre, year: row.year,
                                                 loudness: row.loudness, artist: row.artist ?? "",
                                                 playCount: row.playCount, lastPlayedAt: row.lastPlayedAt)
         guard currentCandidate.bpm > 0 else { return false }
-        let excluded = player.queue.items.map(\.id) + autoMixPlayed
-        guard let candidates = try? await database.autoMixCandidates(currentBPM: currentCandidate.bpm,
-                                                                    excluding: excluded, limit: 400),
-              !candidates.isEmpty else { return false }
+        guard let candidates = try? await database.writer.read({ [items = player.queue.items, played = autoMixPlayed] db in
+            try LibraryDatabase.autoMixCandidates(db, currentBPM: currentCandidate.bpm,
+                                                  excluding: items.map(\.id) + played, limit: 400)
+        }),
+              !candidates.isEmpty, !Task.isCancelled, player.queue.snapshotRevision == revision else { return false }
         let recentArtist = player.queue.history.last?.artist
         guard let pick = AutoMixPicker.pick(from: candidates, current: currentCandidate, recentArtist: recentArtist,
                                             genreChangesInLastSongs: genreChangesInLastSongs, now: now),
-              let track = try? await database.writer.read({ db in try Track.fetchOne(db, key: pick.id) }) else { return false }
+              let track = try? await database.writer.read({ db in try Track.fetchOne(db, key: pick.id) }),
+              !Task.isCancelled, player.isAutomixing, player.state != .stopped, player.queue.snapshotRevision == revision else { return false }
         player.playLater([playableItem(for: track)])
         // Measured while it is waiting: its grid and phrase length are ready when its turn comes.
         tempo.prioritize([pick.id])
@@ -607,22 +692,35 @@ final class AppModel {
     /// Queues the songs right after the one playing and starts a beat-matched mix into them.
     func mixNext(_ tracks: [Track]) {
         guard !tracks.isEmpty else { return }
-        player.playNext(tracks.map(playableItem))
-        if player.state == .playing { player.mixNextNow() }
+        let playing = player.state == .playing
+        setAutoMix(true)
+        playNext(tracks)
+        if playing { player.next() }
     }
 
     /// Plays songs with Auto Mix on, so the player mixes through them instead of cutting between them.
     func mix(_ tracks: [Track], shuffle: Bool = false) {
         guard !tracks.isEmpty else { return }
-        player.isAutomixing = true
-        UserDefaults.standard.set(true, forKey: PlaybackPrefs.autoMix)
+        setAutoMix(true)
         play(tracks, shuffle: shuffle)
     }
 
-    /// Makes the queued song at <<BT>>index<<BT>> the next one and starts a mix into it.
+    /// Play Now keeps the other upcoming songs in order during a running Auto Mix.
+    func playQueueIndex(_ index: Int) {
+        guard player.queue.items.indices.contains(index) else { return }
+        if player.isAutomixing, player.state == .playing, let current = player.queue.currentIndex, index > current {
+            mixIntoQueueIndex(index)
+        } else {
+            player.jump(toQueueIndex: index)
+        }
+    }
+
+    /// Makes the queued song the next one and starts a mix into it.
     func mixIntoQueueIndex(_ index: Int) {
-        moveQueueIndexToTop(index)
-        if player.state == .playing { player.mixNextNow() }
+        guard let current = player.queue.currentIndex, index > current, player.queue.items.indices.contains(index) else { return }
+        if !player.isAutomixing { setAutoMix(true) }
+        if index != current + 1 { moveQueueIndexToTop(index) }
+        if player.state == .playing { player.next() }
     }
 
     /// Moves a queued song to the front of Up Next, right after the one playing.
@@ -826,23 +924,36 @@ final class AppModel {
 
     /// Measures a song's tempo from its audio and stores it, for beat-matched crossfades.
     func detectBPM(for track: Track) {
-        // Manual detection counts too, so the background job leaves this song alone.
-        guard let id = track.id else { return }
-        let url = track.url
-        Task { [database] in
-            let analysis = try? await Task.detached(priority: .utility) {
-                try TempoAnalyzer.analyzeDetailed(url: url, start: track.startTime, end: track.endTime)
-            }.value
-            if let analysis { try? database.setAnalysis(analysis, trackId: id) }
+        guard let id = track.id, track.gridLocked != true else { return }
+        Task {
+            do {
+                let analysis = try await Task.detached(priority: .utility) {
+                    try TempoAnalyzer.analyzeDetailed(url: track.url, start: track.startTime, end: track.endTime)
+                }.value
+                try database.setAnalysis(analysis, trackId: id)
+                try refreshPlaybackAnalysis(trackID: id)
+            } catch {
+                errorMessage = "Could not analyze " + track.title + ". " + error.localizedDescription
+            }
         }
     }
 
-    /// Saves a hand-corrected grid (tap tempo, nudge, half/double), keeping the detected key.
-    func saveGrid(for track: Track, bpm: Double, phase: Double) {
-        guard let id = track.id else { return }
-        let grid = BeatGrid(bpm: bpm, firstBeat: max(0, phase),
-                            beatsPerBar: track.beatsPerBar ?? 4, barsPerPhrase: track.barsPerPhrase ?? 8)
-        try? database.setGrid(grid, trackId: id)
+    /// Saves the user's exact tempo and bar anchor, and refreshes the queue without restarting playback.
+    func saveGrid(for track: Track, bpm: Double, phase: Double) throws {
+        guard let id = track.id else { throw CocoaError(.fileNoSuchFile) }
+        let grid = BeatGrid(bpm: bpm, firstBeat: phase, beatsPerBar: track.beatsPerBar ?? 4,
+                            barsPerPhrase: track.barsPerPhrase ?? 8, downbeatConfidence: 1,
+                            phraseStartBar: track.phraseStartBar ?? 0, isLocked: true)
+        try database.setGrid(grid, trackId: id)
+        try refreshPlaybackAnalysis(trackID: id)
+        legacyMixGrids.gridChanged(id)
+    }
+
+    private func refreshPlaybackAnalysis(trackID: Int64) throws {
+        guard let track = try database.writer.read({ try LibraryDatabase.track($0, id: trackID) }) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        applyPlaybackAnalysis(track)
     }
 
     /// Re-measures songs that already have a BPM tag so they also get a beat phase and a key.
@@ -857,11 +968,11 @@ final class AppModel {
     func toggleLoved(_ track: Track) {
         guard let id = track.id else { return }
         let loved = !track.isLoved
-        try? database.setLoved(loved, trackId: id)
-        lastfm.lovedChanged(trackIds: [id], loved: loved)
-        // Apple Music owns favourites for the iPhone: mirror this change without blocking the UI.
-        if let path = try? database.path(forTrackId: id) {
-            Task { await appleMusic.setFavorite(path: path, loved: loved) }
+        do {
+            try database.setLoved(loved, trackId: id)
+            lastfm.lovedChanged(trackIds: [id], loved: loved)
+        } catch {
+            errorMessage = "Could not update this favourite. \(error.localizedDescription)"
         }
     }
 
@@ -936,8 +1047,19 @@ final class AppModel {
     }
 
     func add(_ tracks: [Track], to playlist: Playlist) {
-        guard let id = playlist.id else { return }
-        try? database.addTracks(tracks.compactMap(\.id), toPlaylist: id)
+        addTrackIDs(tracks.compactMap(\.id), to: playlist)
+    }
+
+    @discardableResult
+    func addTrackIDs(_ ids: [Int64], to playlist: Playlist?) -> Bool {
+        guard !ids.isEmpty, let playlist, !playlist.isSmart, let id = playlist.id else { return false }
+        do {
+            try database.addTracks(ids, toPlaylist: id)
+            return true
+        } catch {
+            errorMessage = "Could not add songs to the playlist: \(error.localizedDescription)"
+            return false
+        }
     }
 
     func showInFinder(_ tracks: [Track]) {

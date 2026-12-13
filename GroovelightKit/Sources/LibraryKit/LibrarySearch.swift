@@ -40,7 +40,10 @@ public struct SearchMatcher: Sendable {
     /// Lower is better: 0 exact, 1 the text starts with the query, 2 every query word starts a word of the text. Nil when
     /// some query word matches nothing.
     public func score(_ text: String) -> Int? {
-        let textWords = Self.words(text)
+        score(words: Self.words(text))
+    }
+
+    fileprivate func score(words textWords: [String]) -> Int? {
         guard !words.isEmpty, words.allSatisfy({ word in textWords.contains { $0.hasPrefix(word) } }) else { return nil }
         let joined = textWords.joined(separator: " ")
         if joined == phrase { return 0 }
@@ -55,31 +58,77 @@ public struct SearchMatcher: Sendable {
     }
 }
 
-extension LibraryDatabase {
-    /// Artists, albums, songs and credited people matching `query`, best matches first in each category.
-    public static func search(_ db: Database, query: String, limit: Int = 300) throws -> LibrarySearchResults {
-        let matcher = SearchMatcher(query)
-        guard !matcher.isEmpty else { return LibrarySearchResults() }
-        var results = LibrarySearchResults()
+/// A snapshot of the grouped metadata needed across keystrokes. Observe its initializer so changes to the
+/// selected columns replace the snapshot. Song rows and full-text scores always come from the current read.
+public final class LibrarySearchIndex: Sendable {
+    private struct Entry<Item: Sendable>: Sendable {
+        let item: Item
+        let words: [String]
+        let combined: [String]?
 
-        results.artists = ranked(try artists(db), limit: limit) { matcher.score($0.name) }
-
-        // Albums by title first, then albums of a matching artist.
-        results.albums = ranked(try albums(db, sort: .artist), limit: limit) { album in
-            matcher.score(album.title) ?? matcher.score(album.title + " " + album.artist).map { $0 + 3 }
+        init(_ item: Item, title: String, artist: String? = nil) {
+            self.item = item
+            let words = SearchMatcher.words(title)
+            self.words = words
+            combined = artist.map { words + SearchMatcher.words($0) }
         }
+    }
 
-        results.songs = try searchSongs(db, matcher: matcher, limit: limit)
+    private let artists: [Entry<ArtistSummary>]
+    private let albums: [Entry<AlbumSummary>]
+    private let people: [Entry<CreditedPerson>]
 
+    public init(_ db: Database) throws {
+        artists = try LibraryDatabase.artists(db).map { Entry($0, title: $0.name) }
+        albums = try LibraryDatabase.albums(db, sort: .artist).map { Entry($0, title: $0.title, artist: $0.artist) }
+        people = try LibraryDatabase.creditedPeople(db).map { Entry($0, title: $0.person.name) }
+    }
+
+    public func search(_ db: Database, query: String, limit: Int = 300) throws -> LibrarySearchResults {
+        let matcher = SearchMatcher(query)
+        guard !matcher.isEmpty, limit > 0 else { return LibrarySearchResults() }
+        var results = LibrarySearchResults()
+        results.artists = ranked(artists, matcher: matcher, limit: limit)
+        results.albums = ranked(albums, matcher: matcher, limit: limit)
+        results.songs = try LibraryDatabase.searchSongs(db, matcher: matcher, limit: limit)
         let artistNames = Set(results.artists.map { $0.name.lowercased() })
-        results.people = ranked(try creditedPeople(db), limit: limit) { person in
-            artistNames.contains(person.person.name.lowercased()) ? nil : matcher.score(person.person.name)
+        results.people = ranked(people, matcher: matcher, limit: limit) { person in
+            !artistNames.contains(person.person.name.lowercased())
         }
         return results
     }
 
+    /// Scores 0–2 are title matches. Scores 3–5 include the album artist. Keeping the first N of
+    /// each score preserves original order for ties without collecting and sorting every matching row.
+    private func ranked<T: Sendable>(_ entries: [Entry<T>], matcher: SearchMatcher, limit: Int,
+                                     include: (T) -> Bool = { _ in true }) -> [T] {
+        var buckets = Array(repeating: [T](), count: 6)
+        for entry in entries {
+            let rank = matcher.score(words: entry.words)
+                ?? entry.combined.flatMap { matcher.score(words: $0) }.map { $0 + 3 }
+            guard let rank, buckets[rank].count < limit, include(entry.item) else { continue }
+            buckets[rank].append(entry.item)
+            if buckets[0].count == limit { break }
+        }
+        return Array(buckets.joined().prefix(limit))
+    }
+}
+
+extension LibraryDatabase {
+    /// Artists, albums, songs and credited people matching the query, best matches first in each category.
+    public static func search(_ db: Database, query: String, limit: Int = 300) throws -> LibrarySearchResults {
+        guard limit > 0, !SearchMatcher(query).isEmpty else { return LibrarySearchResults() }
+        return try LibrarySearchIndex(db).search(db, query: query, limit: limit)
+    }
+
+    public static func searchSongs(_ db: Database, query: String, limit: Int = 300) throws -> [Track] {
+        let matcher = SearchMatcher(query)
+        guard !matcher.isEmpty, limit > 0 else { return [] }
+        return try searchSongs(db, matcher: matcher, limit: limit)
+    }
+
     /// Songs by full-text search, a title match weighing most.
-    private static func searchSongs(_ db: Database, matcher: SearchMatcher, limit: Int) throws -> [Track] {
+    fileprivate static func searchSongs(_ db: Database, matcher: SearchMatcher, limit: Int) throws -> [Track] {
         let pattern = matcher.words.map { "\"\($0)\"*" }.joined(separator: " ")
         // Columns: title, artist, album, albumArtist, composer, genre.
         return try Track.fetchAll(db, sql: """
@@ -91,7 +140,7 @@ extension LibraryDatabase {
     }
 
     /// Everyone in the credits, one entry per person (by MusicBrainz id, or by name without one).
-    private static func creditedPeople(_ db: Database) throws -> [CreditedPerson] {
+    fileprivate static func creditedPeople(_ db: Database) throws -> [CreditedPerson] {
         let rows = try Row.fetchAll(db, sql: """
             SELECT MIN(name) AS name, artistId, COUNT(DISTINCT albumKey) AS albumCount, GROUP_CONCAT(roles, char(10)) AS roles
             FROM creditIndex
@@ -104,15 +153,5 @@ extension LibraryDatabase {
             return CreditedPerson(person: CreditPerson(name: row["name"], artistId: row["artistId"]), roles: roles,
                                   albumCount: row["albumCount"])
         }
-    }
-
-    /// The items that match, best score first (ties keep their order), at most `limit`.
-    private static func ranked<T>(_ items: [T], limit: Int, score: (T) -> Int?) -> [T] {
-        var matches: [(item: T, score: Int, index: Int)] = []
-        for (index, item) in items.enumerated() {
-            if let value = score(item) { matches.append((item, value, index)) }
-        }
-        matches.sort { $0.score != $1.score ? $0.score < $1.score : $0.index < $1.index }
-        return matches.prefix(limit).map(\.item)
     }
 }

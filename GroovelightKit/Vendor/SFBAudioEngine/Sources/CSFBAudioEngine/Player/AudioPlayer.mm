@@ -738,6 +738,7 @@ bool sfb::AudioPlayer::pause() noexcept {
             return false;
         }
         const auto prevFlags = clearFlags(Flags::playing);
+        songOriginSeconds_.store(NAN);
         wasPlaying = bits::is_set(prevFlags, Flags::playing);
     }
 
@@ -963,6 +964,7 @@ bool sfb::AudioPlayer::seekToFrameInSnapshot(const detail::TransportSnapshot &sn
 
     const auto clampedFrame = std::clamp(frame, 0LL, snapshot.frameLength_ - 1);
     if (clampedFrame != snapshot.framePosition_) {
+        songOriginSeconds_.store(NAN);
         pendingSeek_.store({.sequenceNumber_ = snapshot.sequenceNumber_, .frame_ = clampedFrame},
                            std::memory_order_release);
         decodingSemaphore_.signal();
@@ -1521,6 +1523,7 @@ bool sfb::AudioPlayer::decodeIntoRingBuffer(DecoderState *decoderState, AVAudioP
             }
         }
 
+        descriptor.firstFrame_ = decoderState->decoder_.framePosition;
         // Decode audio into the buffer, converting to the rendering format in the process
         if (NSError *error = nil; !decoderState->decodeAudio(buffer, &error)) {
             decoderState->error_ = error;
@@ -1609,6 +1612,17 @@ int64_t sfb::AudioPlayer::decodingTimeout(DecoderState *decoderState) const noex
 
 // MARK: - Rendering
 
+uint64_t sfb::AudioPlayer::hostTimeForSongTime(double songTime) const noexcept {
+    const auto flags = loadFlags();
+    if (bits::is_set_or_is_clear(flags, Flags::muted, Flags::playing) ||
+        bits::is_set(flags, Flags::audioStale) || pendingSeek_.load().frame_ >= 0 ||
+        renderGeneration_.load() != playbackGeneration_.load()) return 0;
+    const double seconds = songOriginSeconds_.load() + songTime / renderRate_.load();
+    if (!std::isfinite(seconds) || seconds <= 0) return 0;
+    return host_time::fromNanoseconds(static_cast<uint64_t>(seconds * nanosecondsPerSecond));
+}
+
+
 OSStatus sfb::AudioPlayer::render(BOOL &isSilence, const AudioTimeStamp &timestamp, AVAudioFrameCount frameCount,
                                   AudioBufferList &outputData) noexcept {
     const auto flags = loadFlags();
@@ -1622,8 +1636,10 @@ OSStatus sfb::AudioPlayer::render(BOOL &isSilence, const AudioTimeStamp &timesta
         clearFlags(Flags::audioStale);
     }
 
-    // Output silence if muted, not playing, or the ring buffer was just emptied
-    if (bits::is_set_or_is_clear(flags, Flags::muted, Flags::playing) || isStale) {
+    // A scheduled entry cannot consume its cue until the device provides a clock.
+    const auto scheduledStart = startHostTime_.load();
+    const bool waitingForClock = scheduledStart && !(timestamp.mFlags & kAudioTimeStampHostTimeValid);
+    if (bits::is_set_or_is_clear(flags, Flags::muted, Flags::playing) || isStale || waitingForClock) {
         isSilence = YES;
         for (AudioBuffer &buffer : std::span{outputData.mBuffers, outputData.mNumberBuffers}) {
             std::memset(buffer.mData, 0, buffer.mDataByteSize);
@@ -1631,12 +1647,45 @@ OSStatus sfb::AudioPlayer::render(BOOL &isSilence, const AudioTimeStamp &timesta
         return noErr;
     }
 
+    // Hold decoded samples until the outgoing deck reaches its selected boundary.
+    // No timers, allocations or blocking operations in the render callback.
+    auto audioTimestamp = timestamp;
+    uint32_t prefix = 0;
+    if (const auto start = scheduledStart) {
+        if (start > timestamp.mHostTime) {
+            const double untilStart = static_cast<double>(host_time::toNanoseconds(start - timestamp.mHostTime)) /
+                                      nanosecondsPerSecond;
+            const auto sourceRate = audioBuffer_.format().mSampleRate * renderRate_.load();
+            prefix = static_cast<uint32_t>(std::min<double>(frameCount, std::ceil(untilStart * sourceRate)));
+            if (prefix == frameCount) {
+                isSilence = YES;
+                for (auto &buffer : std::span{outputData.mBuffers, outputData.mNumberBuffers})
+                    std::memset(buffer.mData, 0, buffer.mDataByteSize);
+                return noErr;
+            }
+            audioTimestamp.mHostTime = start;
+        }
+        startHostTime_.store(0);
+    }
+    frameCount -= prefix;
+
     // Read audio from the ring buffer
     const auto framesRead = static_cast<uint32_t>(audioBuffer_.read(outputData, frameCount));
 
+    if (prefix) {
+        const size_t stride = audioBuffer_.format().mBytesPerFrame;
+        for (auto &buffer : std::span{outputData.mBuffers, outputData.mNumberBuffers}) {
+            auto *bytes = static_cast<uint8_t *>(buffer.mData);
+            std::memmove(bytes + prefix * stride, bytes, framesRead * stride);
+            std::memset(bytes, 0, prefix * stride);
+            std::memset(bytes + (prefix + framesRead) * stride, 0, (frameCount - framesRead) * stride);
+            buffer.mDataByteSize = static_cast<uint32_t>((frameCount + prefix) * stride);
+        }
+    }
+
     // Enqueue frames rendered event(s)
     if (framesRead > 0) [[likely]] {
-        enqueueFramesRenderedEvents(framesRead, timestamp);
+        enqueueFramesRenderedEvents(framesRead, audioTimestamp);
     } else {
         isSilence = YES;
         enqueueEmptyFramesRenderedEvent(timestamp);
@@ -1679,6 +1728,14 @@ void sfb::AudioPlayer::enqueueFramesRenderedEvents(uint32_t framesRead, const Au
 
         const auto frameOffset = framesRead - framesRemaining;
 
+        const auto first = renderingChunk_->descriptor_.firstFrame_;
+        if (frameOffset == 0 && first >= 0 && (timestamp.mFlags & kAudioTimeStampHostTimeValid)) {
+            const double seconds = static_cast<double>(host_time::toNanoseconds(timestamp.mHostTime)) /
+                                   nanosecondsPerSecond;
+            songOriginSeconds_.store(seconds - (first + renderingChunk_->framesConsumed_) /
+                                     (audioBuffer_.format().mSampleRate * renderRate_.load()));
+            renderGeneration_.store(renderingChunk_->descriptor_.playbackGeneration_);
+        }
         const auto chunkSequenceNumber = renderingChunk_->descriptor_.sequenceNumber_;
         const auto chunkFramesRemaining = renderingChunk_->framesRemaining();
         const auto chunkFramesConsumed = std::min(chunkFramesRemaining, framesRemaining);
@@ -1690,6 +1747,7 @@ void sfb::AudioPlayer::enqueueFramesRenderedEvents(uint32_t framesRead, const Au
         // Rendering is starting
         if (renderingChunk_->framesConsumed_ == 0 && chunkSequenceNumber != lastRenderedSequenceNumber_) [[unlikely]] {
             const auto eventTime = hostTimeForFrameOffset(frameOffset, timestamp, audioBuffer_.format().mSampleRate);
+            if (timestamp.mFlags & kAudioTimeStampHostTimeValid) firstRenderedHostTime_.store(eventTime);
             if (!events_.enqueue(EventCommand::renderingStarted, eventTime,
                                  renderingChunk_->descriptor_.sequenceNumber_,
                                  renderingChunk_->descriptor_.playbackGeneration_)) [[unlikely]] {

@@ -44,6 +44,8 @@ struct DecodedChunkDescriptor final {
     uint64_t playbackGeneration_{0};
     /// Decoder sequence number that produced the audio
     uint64_t sequenceNumber_{0};
+    /// First source frame, including any cue seek.
+    int64_t firstFrame_{-1};
     /// Number of audio frames in the chunk
     uint32_t frameLength_{0};
     /// Whether this is the last chunk from the decoder
@@ -207,6 +209,15 @@ class AudioPlayer final {
     // MARK: - Playback Control
 
     bool play(NSError **error) noexcept;
+    // The source node runs on the device host clock. Publish the song origin reconstructed
+    // from each decoded chunk so scheduling remains accurate after a seek or a tempo change.
+    std::atomic_uint64_t startHostTime_{0};
+    std::atomic<double> renderRate_{1};
+    std::atomic<double> songOriginSeconds_{NAN};
+    std::atomic_uint64_t renderGeneration_{0};
+    std::atomic_uint64_t firstRenderedHostTime_{0};
+    static_assert(std::atomic<double>::is_always_lock_free);
+    uint64_t hostTimeForSongTime(double songTime) const noexcept;
     bool pause() noexcept;
     bool resume() noexcept;
     void stop() noexcept;

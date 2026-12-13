@@ -113,6 +113,8 @@ final class TempoStore {
         if task == nil, isEnabled { start() }
     }
 
+    @ObservationIgnored var onSavedAnalysis: (@MainActor (Int64) -> Void)?
+
     /// Whether music is playing (set by the app): the backlog waits for a pause.
     @ObservationIgnored var isPlaying: @MainActor () -> Bool = { false }
 
@@ -215,7 +217,8 @@ final class TempoStore {
                 guard await waitForPace() else { return }
                 await measurePhrase(trackId: id, isPlayingSong: id == wanted.first)
             }
-            var ids = (try? await database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, among: wanted) }) ?? []
+            let eligible = wanted.filter { !skipped.contains($0) && !retries.isDead($0) }
+            var ids = (try? await database.writer.read { try LibraryDatabase.trackIdsNeedingTempo($0, among: eligible) }) ?? []
             let fromBacklog = ids.isEmpty
             if fromBacklog {
                 // Room for everything skipped or put aside, so a page of unreadable songs cannot hide the work.
@@ -223,8 +226,8 @@ final class TempoStore {
                 ids = (try? await database.writer.read {
                     try LibraryDatabase.trackIdsNeedingTempo($0, limit: limit)
                 }) ?? []
+                ids.removeAll { skipped.contains($0) || retries.isDead($0) }
             }
-            ids.removeAll { skipped.contains($0) || retries.isDead($0) }
             guard !ids.isEmpty else { break }
             if fromBacklog, isPlaying() {
                 try? await Task.sleep(for: Self.playingRecheck)
@@ -258,10 +261,18 @@ final class TempoStore {
                     analyzing.cancel()
                 }
                 watcher?.cancel()
+                guard !Task.isCancelled, generation == pass else { return }
                 switch result {
                 case .success(let analysis):
                     // A grid and key, or nils for silence / a tempo out of range: either way it is checked.
-                    try? database.setAnalysis(analysis, trackId: id)
+                    do {
+                        try database.setAnalysis(analysis, trackId: id)
+                        onSavedAnalysis?(id)
+                    } catch {
+                        self.skipped.insert(id)
+                        recordFailure(id: id, title: track.title, error: error)
+                        continue jobs
+                    }
                     retries.recordSuccess(id)
                     saveRetries()
                     failedTracks.removeAll { $0.id == id }
@@ -346,15 +357,16 @@ final class TempoStore {
         } onCancel: {
             analyzing.cancel()
         }
+        guard !Task.isCancelled else { return }
         switch result {
-        case .success(let bars?):
-            try? database.setPhraseBars(bars, trackId: trackId)
-            NSLog("Groovelight: %@ has %d-bar phrases", track.title, bars)
-        case .success(nil):
-            // Nothing stood out: keep what the song has and stop asking for it.
-            let kept = track.barsPerPhrase ?? 8
-            try? database.setPhraseBars(kept, trackId: trackId)
-            NSLog("Groovelight: no phrase length stood out for %@, keeping %d bars", track.title, kept)
+        case .success(let bars):
+            do {
+                try database.setPhraseBars(bars ?? track.barsPerPhrase ?? 8, trackId: trackId)
+                onSavedAnalysis?(trackId)
+                if let bars { NSLog("Groovelight: %@ has %d-bar phrases", track.title, bars) }
+            } catch {
+                recordFailure(id: trackId, title: track.title, error: error)
+            }
         case .failure(let error):
             NSLog("Groovelight: phrase length of %@ could not be measured: %@", track.title, String(describing: error))
         }

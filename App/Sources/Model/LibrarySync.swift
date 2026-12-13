@@ -27,6 +27,8 @@ final class LibrarySync {
     /// Library folders whose next scan shows progress (first scan of a new folder, Rescan Now).
     @ObservationIgnored private var loudRoots = Set<Int64>()
     @ObservationIgnored private var drainTask: Task<Void, Never>?
+    /// Failed work is retried by the timer or when another event for this root arrives.
+    @ObservationIgnored private var failedScopes: [Int64: ScanScope] = [:]
     /// Holds on the watcher's scans (while tags are written into files): changes wait until the last one is released.
     @ObservationIgnored private var holds = 0
     @ObservationIgnored private var timerTask: Task<Void, Never>?
@@ -165,11 +167,19 @@ final class LibrarySync {
             var total = ScanSummary()
             while !changes.isEmpty, holds == 0 {
                 let upTo = changes.latestEventId
+                var batch = LibraryChanges(roots: changes.roots)
                 for (rootId, scope) in changes.take() {
+                    batch.requeue(scope, rootId: rootId)
+                    if let failed = failedScopes[rootId] { batch.requeue(failed, rootId: rootId) }
+                }
+                for (rootId, scope) in batch.take() {
                     if let summary = await scan(rootId: rootId, scope: scope) {
                         total.added += summary.added
                         total.updated += summary.updated
                         total.removed += summary.removed
+                        failedScopes.removeValue(forKey: rootId)
+                    } else {
+                        failedScopes[rootId] = scope
                     }
                 }
                 if let upTo { await saveEventId(upTo) }
@@ -204,8 +214,7 @@ final class LibrarySync {
                 model.lastScanSummary = summary
                 lastNetworkCheck[rootId] = .now
                 if FolderWatcher.isLocalVolume(root.path) {
-                    try? model.database.setWatchState(rootId: rootId, eventId: startId, volumeId: FolderWatcher.historyId(for: root.path))
-                    savedEventIds[rootId] = startId
+                    try recordCheckpoint(startId, rootId: rootId, path: root.path)
                 }
             }
             return summary
@@ -222,10 +231,16 @@ final class LibrarySync {
     /// Records that every watched local folder's changes are in the library up to `eventId`.
     private func saveEventId(_ eventId: UInt64) async {
         for root in await availableRoots() where !networkFolders.contains(root.path) {
-            guard let id = root.id, eventId > (savedEventIds[id] ?? 0) else { continue }
-            try? model.database.setWatchState(rootId: id, eventId: eventId, volumeId: FolderWatcher.historyId(for: root.path))
-            savedEventIds[id] = eventId
+            guard let id = root.id, failedScopes[id] == nil else { continue }
+            do { try recordCheckpoint(eventId, rootId: id, path: root.path) }
+            catch { log("Could not save folder event position: \(error.localizedDescription)") }
         }
+    }
+
+    private func recordCheckpoint(_ eventId: UInt64, rootId: Int64, path: String) throws {
+        guard eventId > (savedEventIds[rootId] ?? 0) else { return }
+        try model.database.setWatchState(rootId: rootId, eventId: eventId, volumeId: FolderWatcher.historyId(for: path))
+        savedEventIds[rootId] = eventId
     }
 
     // MARK: - Drives, sleep and timers
@@ -290,6 +305,7 @@ final class LibrarySync {
     private func timerFired() async {
         for root in await availableRoots() {
             guard let id = root.id else { continue }
+            if let failed = failedScopes[id] { changes.requeue(failed, rootId: id) }
             let isNetwork = networkFolders.contains(root.path)
             let networkDue = isNetwork && Date.now.timeIntervalSince(lastNetworkCheck[id] ?? .distantPast) > Self.networkInterval
             let fullDue = root.lastFullScanAt.map { Date.now.timeIntervalSince($0) > Self.fullCheckInterval } ?? true

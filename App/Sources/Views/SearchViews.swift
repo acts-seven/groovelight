@@ -87,20 +87,96 @@ private struct SearchLandingView: View {
     }
 }
 
+/// A search observation must stop showing the old page as soon as the request changes.
+/// Retry transient read failures twice, then let the user restart just the failed observation.
+private struct SearchObservation<ID: Equatable & Sendable, Value: Sendable, Content: View>: View {
+    private struct Request: Equatable {
+        let id: ID
+        let retry: Int
+    }
+
+    let database: LibraryDatabase
+    let id: ID
+    let fetch: @Sendable (Database) throws -> Value
+    @ViewBuilder let content: (Value) -> Content
+    @State private var result: (id: ID, value: Result<Value, Error>)?
+    @State private var retry = 0
+
+    var body: some View {
+        ZStack {
+            if let result, result.id == id {
+                switch result.value {
+                case .success(let value):
+                    content(value)
+                case .failure(let error):
+                    ContentUnavailableView {
+                        Label("Search Unavailable", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(error.localizedDescription)
+                    } actions: {
+                        Button("Try Again") {
+                            self.result = nil
+                            retry += 1
+                        }
+                    }
+                }
+            } else {
+                ProgressView("Searching…")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: Request(id: id, retry: retry)) {
+            let delays = [0, 200, 600]
+            for (attempt, delay) in delays.enumerated() {
+                do {
+                    if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                    try Task.checkCancellation()
+                    for try await value in database.observe(fetch) {
+                        try Task.checkCancellation()
+                        result = (id, .success(value))
+                    }
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    result = attempt == delays.count - 1 ? (id, .failure(error)) : nil
+                }
+            }
+        }
+    }
+}
+
 /// Search results like Music's: a section per category ("Artists ›" opens them all), artists as large round photos,
 /// albums in one row of covers, songs in a grid of three rows that scrolls sideways, and people from the credits.
 struct SearchResultsView: View {
+    private struct Request: Equatable, Sendable {
+        var query: String
+        var indexID: ObjectIdentifier
+    }
+
     var query: String
     @Environment(AppModel.self) private var model
-    @State private var page = SearchPage()
-    /// The query `page` belongs to (nil until the first search finishes, so "No Results" does not flash).
-    @State private var resultsQuery: String?
 
     var body: some View {
+        // Keep grouped metadata and folded words alive across keystrokes. GRDB tracks the columns
+        // used by the index separately from each query's live song rows and artist photos.
+        SearchObservation(database: model.database, id: ObjectIdentifier(model.database), fetch: {
+            try LibrarySearchIndex($0)
+        }) { index in
+            SearchObservation(database: model.database, id: Request(query: query, indexID: ObjectIdentifier(index)),
+                              fetch: { [query] db in try SearchPage.load(db, query: query, index: index) }) { page in
+                resultsPage(page)
+            }
+        }
+        .onChange(of: model.path.count) { old, new in
+            if new > old { RecentSearches.add(query) }
+        }
+    }
+
+    private func resultsPage(_ page: SearchPage) -> some View {
         let results = page.results
-        ScrollView {
+        return ScrollView {
             VStack(alignment: .leading, spacing: 30) {
-                if resultsQuery != nil && results.isEmpty {
+                if results.isEmpty {
                     ContentUnavailableView.search(text: query)
                         .padding(.top, 60)
                 }
@@ -137,14 +213,6 @@ struct SearchResultsView: View {
             .padding(.horizontal, 28)
             .padding(.vertical, 20)
         }
-        .observing(model.database, id: query, { [query] db in try SearchPage.load(db, query: query) }) { [query] value in
-            page = value
-            resultsQuery = query
-        }
-        // Opening a result remembers the search.
-        .onChange(of: model.path.count) { old, new in
-            if new > old { RecentSearches.add(query) }
-        }
     }
 
     /// A category's header ("Albums ›", which opens all of them) above its row.
@@ -172,8 +240,8 @@ struct SearchPage: Sendable {
     var results = LibrarySearchResults()
     var photos: [String: String] = [:]
 
-    static func load(_ db: Database, query: String) throws -> SearchPage {
-        let results = try LibraryDatabase.search(db, query: query)
+    static func load(_ db: Database, query: String, index: LibrarySearchIndex? = nil) throws -> SearchPage {
+        let results = try index?.search(db, query: query) ?? LibraryDatabase.search(db, query: query)
         var photos: [String: String] = [:]
         for artist in results.artists.prefix(100) {
             if let data = try LibraryDatabase.artistInfo(db, name: artist.name)?.data,
@@ -190,9 +258,17 @@ struct SearchCategoryView: View {
     var category: SearchCategory
     var query: String
     @Environment(AppModel.self) private var model
-    @State private var page = SearchPage()
 
     var body: some View {
+        SearchObservation(database: model.database, id: query, fetch: { [query] db in
+            try SearchPage.load(db, query: query)
+        }) { page in
+            resultsPage(page)
+        }
+        .navigationTitle(category.rawValue)
+    }
+
+    private func resultsPage(_ page: SearchPage) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -220,8 +296,6 @@ struct SearchCategoryView: View {
             }
             .padding(28)
         }
-        .navigationTitle(category.rawValue)
-        .observing(model.database, id: query, { [query] db in try SearchPage.load(db, query: query) }) { page = $0 }
     }
 }
 

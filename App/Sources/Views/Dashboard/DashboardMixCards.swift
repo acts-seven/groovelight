@@ -1,4 +1,5 @@
 import BeatKit
+import GRDB
 import LibraryKit
 import PlayerCore
 import SwiftUI
@@ -19,91 +20,33 @@ struct DashboardCard<Content: View>: View {
     }
 }
 
-/// AUTO MIX: the switch, how long a mix is, the bass swap, and the button that starts one now.
+/// Auto Mix chooses the transition for each pair of songs.
 struct DashboardAutoMixCard: View {
-    /// How many bars a mix should span. The engine reads this key when it plans phrase-long mixes.
-    static let phraseBarsKey = "player.mixPhraseBars"
-
     @Environment(AppModel.self) private var model
-    @AppStorage(DashboardAutoMixCard.phraseBarsKey) private var phraseBars = 16
 
     var body: some View {
         let player = model.player
         DashboardCard(title: "Auto Mix") {
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle("Mix each song into the next", isOn: Binding(get: { player.isAutomixing }, set: setAutoMix))
-                    .toggleStyle(.switch)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Phrase")
-                        Spacer()
-                        Picker("Phrase", selection: $phraseBars) {
-                            Text("16 bars").tag(16)
-                            Text("32 bars").tag(32)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Text(lengthCaption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Toggle("Swap the bass mid-mix", isOn: Binding(get: { player.bassSwapEnabled }, set: setBassSwap))
-                    .toggleStyle(.switch)
-
-                Button("Mix to Next Now") { player.mixNextNow() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canMixNow(player))
-                    .help("Starts the mix into the next song right away, instead of waiting for this one to end.")
-            }
+            Toggle("Mix songs automatically", isOn: Binding(get: { player.isAutomixing }, set: { model.setAutoMix($0) }))
+                .toggleStyle(.switch)
+            Text("Auto Mix blends songs in queue order and matches the beat when the tracks fit.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button("Next") { player.next() }
+                .buttonStyle(.borderedProminent)
+                .disabled(!player.canMixNow)
+                .help("Blend into the next song without waiting for this one to end.")
         }
-    }
-
-    /// How long the chosen phrase is on the song that is playing.
-    private var lengthCaption: String {
-        guard let grid = MixForecast.grid(of: model.player.current) else {
-            return "A mix will span \(phraseBars) bars."
-        }
-        let bars = MixPlanner.phraseBars(for: grid, preferred: phraseBars)
-        let seconds = Int((Double(bars) * grid.secondsPerBar).rounded())
-        return "A mix will span \(bars) bars: about \(seconds) seconds on this song."
-    }
-
-    private func canMixNow(_ player: PlaybackController) -> Bool {
-        player.state == .playing && !player.isMixing && !player.bitPerfect && player.current != nil
-            && player.queue.nextForAutoAdvance != nil
-    }
-
-    /// The same switch as everywhere else: it turns bit-perfect off (a mix changes the samples), lets the
-    /// auto-DJ fill the queue, and then applies the saved mix settings (length, phrase, beatmatch).
-    private func setAutoMix(_ on: Bool) {
-        model.setAutoMix(on)
-        PlaybackPrefs.apply(to: model.player)
-        // Auto Mix turns the bass swap on by itself; the switch on this card has the last word.
-        model.player.bassSwapEnabled = UserDefaults.standard.bool(forKey: PlaybackPrefs.bassSwap)
-    }
-
-    private func setBassSwap(_ on: Bool) {
-        model.player.bassSwapEnabled = on
-        UserDefaults.standard.set(on, forKey: PlaybackPrefs.bassSwap)
     }
 }
 
 /// MIX QUEUE: the songs that play next, each with Play Now and Remove.
 struct DashboardMixQueueCard: View {
     @Environment(AppModel.self) private var model
-    /// Genres of the queued songs (the queue itself only knows tempo and key).
-    @State private var genres: [Int64: String] = [:]
 
     var body: some View {
         let player = model.player
-        let queue = player.queue
-        let first = (queue.currentIndex ?? -1) + 1
-        let upcoming = Array(queue.upcoming)
-        let ids = upcoming.map(\.id)
+        let upcoming = player.queue.upcoming
         DashboardCard(title: "Mix Queue") {
             if upcoming.isEmpty {
                 Text("Nothing is queued next. Play an album, or use Play Next on a song.")
@@ -111,37 +54,37 @@ struct DashboardMixQueueCard: View {
                     .foregroundStyle(.secondary)
             } else {
                 ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(Array(upcoming.enumerated()), id: \.element.id) { offset, item in
-                            DashboardQueueRow(number: offset + 1, item: item, genre: genres[item.id],
-                                              reason: model.autoMixReasons[item.id],
-                                              playNow: { player.jump(toQueueIndex: first + offset) },
-                                              remove: { player.removeFromQueue(at: first + offset) })
-                            if offset < upcoming.count - 1 { Divider() }
+                    LazyVStack(spacing: 0) {
+                        // Slice indices are queue positions, including when a track appears twice.
+                        ForEach(upcoming.indices, id: \.self) { index in
+                            let item = upcoming[index]
+                            VStack(spacing: 0) {
+                                DashboardQueueRow(number: index - upcoming.startIndex + 1, item: item,
+                                                  reason: model.autoMixReasons[item.id],
+                                                  playNow: { model.playQueueIndex(index) },
+                                                  remove: { player.removeFromQueue(at: index) })
+                                if index + 1 < upcoming.endIndex { Divider() }
+                            }
                         }
                     }
                 }
                 .frame(maxHeight: 300)
             }
         }
-        .observing(model.database, id: ids, { db in ids.isEmpty ? [] : try Track.fetchAll(db, keys: ids) }) { tracks in
-            genres = Dictionary(uniqueKeysWithValues: tracks.compactMap { track in
-                track.id.flatMap { id in track.genre.map { (id, $0) } }
-            })
-        }
     }
-
 }
 
 private struct DashboardQueueRow: View {
+    @Environment(AppModel.self) private var model
+    @State private var tag: (id: Int64, genre: String?)?
     var number: Int
     var item: PlayableItem
-    var genre: String?
     var reason: String?
     var playNow: () -> Void
     var remove: () -> Void
 
     var body: some View {
+        let id = item.id
         HStack(spacing: 8) {
             Text("\(number)")
                 .font(.system(size: 11).monospacedDigit())
@@ -172,6 +115,13 @@ private struct DashboardQueueRow: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.vertical, 5)
+        // Only visible rows need a genre. A reorder can replace the song at this position.
+        .observing(model.database, id: id, { db in
+            try String.fetchOne(db, sql: "SELECT genre FROM track WHERE id = ?", arguments: [id])
+        }) { genre in
+            guard !Task.isCancelled else { return }
+            tag = (id, genre)
+        }
     }
 
     /// What the queue knows about the song: artist, and whatever was measured (tempo, key) or read from its tags (genre).
@@ -179,7 +129,7 @@ private struct DashboardQueueRow: View {
         var parts = [item.artist]
         if let bpm = item.bpm, bpm > 0 { parts.append("\(dashboardTempoText(bpm)) BPM") }
         if let key = item.musicalKey { parts.append(key.camelot) }
-        if let genre, !genre.isEmpty { parts.append(genre) }
+        if let tag, tag.id == item.id, let genre = tag.genre, !genre.isEmpty { parts.append(genre) }
         return parts.joined(separator: " · ")
     }
 }

@@ -8,8 +8,7 @@ func dashboardTempoText(_ bpm: Double) -> String {
     return abs(bpm - rounded) < 0.005 ? String(Int(rounded)) : String(format: "%.2f", bpm)
 }
 
-/// Everything about playing music on one screen: both decks and the crossfader, the song and the volume,
-/// Auto Mix and the queue, the beat tools, the output and the library.
+/// Playback, waveforms, Auto Mix, the queue and library tools.
 struct DashboardView: View {
     var body: some View {
         ScrollView {

@@ -321,7 +321,7 @@ struct BigTransport: View {
         @Bindable var player = model.player
         VStack(spacing: 16 * scale) {
             VStack(spacing: 4) {
-                ScrubBar(value: scrubValue ?? player.currentTime, duration: max(player.duration, 1), isActive: true) { value, done in
+                ScrubBar(item: player.current, value: scrubValue ?? player.currentTime, duration: player.duration, isActive: true) { value, done in
                     if done {
                         player.seek(to: value)
                         scrubValue = nil
@@ -329,7 +329,7 @@ struct BigTransport: View {
                         scrubValue = value
                     }
                 }
-                .frame(height: 14 * scale)
+                .frame(height: 26 * scale)
                 HStack {
                     Text(formatDuration(scrubValue ?? player.currentTime))
                     Spacer()

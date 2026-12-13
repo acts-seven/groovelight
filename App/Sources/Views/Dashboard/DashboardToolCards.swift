@@ -43,7 +43,7 @@ struct DashboardOutputCard: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 18) {
-                    Toggle("Bit-perfect", isOn: Binding(get: { player.bitPerfect }, set: setBitPerfect))
+                    Toggle("Bit-perfect", isOn: Binding(get: { player.bitPerfect }, set: { model.setBitPerfect($0) }))
                         .toggleStyle(.switch)
                         .help("Plays songs exactly as they are in the files: the output device follows each song's sample rate.")
                     Toggle("Exclusive", isOn: Binding(get: { player.exclusiveAccess }, set: setExclusive))
@@ -62,11 +62,6 @@ struct DashboardOutputCard: View {
                 }
             }
         }
-    }
-
-    private func setBitPerfect(_ on: Bool) {
-        model.player.bitPerfect = on
-        UserDefaults.standard.set(on, forKey: PlaybackPrefs.bitPerfect)
     }
 
     private func setExclusive(_ on: Bool) {

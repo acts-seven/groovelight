@@ -184,17 +184,26 @@ private struct PlaylistHeader<Cover: View, Extra: View>: View {
     }
 }
 
+extension Array where Element == Track {
+    /// A playlist mosaic only uses the first four distinct covers, in playlist order.
+    var playlistCoverHashes: [String] {
+        var result = [String]()
+        for track in self {
+            guard let hash = track.artworkHash, !result.contains(hash) else { continue }
+            result.append(hash)
+            if result.count == 4 { break }
+        }
+        return result
+    }
+}
+
 struct PlaylistView: View {
     var playlistId: Int64
     @Environment(AppModel.self) private var model
     @State private var playlist: Playlist?
     @State private var tracks: [Track] = []
 
-    /// Distinct covers of the songs, in playlist order.
-    private var songHashes: [String] {
-        var seen = Set<String>()
-        return tracks.compactMap(\.artworkHash).filter { seen.insert($0).inserted }.prefix(4).map { $0 }
-    }
+    @State private var songHashes: [String] = []
 
     var body: some View {
         ScrollView {
@@ -239,16 +248,16 @@ struct PlaylistView: View {
             }
         }
         .dropDestination(for: TrackTransfer.self) { items, _ in
-            guard playlist?.isSmart != true else { return false }
-            try? model.database.addTracks(items.flatMap(\.ids), toPlaylist: playlistId)
-            return true
+            model.addTrackIDs(items.flatMap(\.ids), to: playlist)
         }
         .navigationTitle(playlist?.name ?? "Playlist")
         .observing(model.database, id: playlistId, { [playlistId] db in
-            (try Playlist.fetchOne(db, key: playlistId), try LibraryDatabase.tracks(db, playlistId: playlistId))
+            let tracks = try LibraryDatabase.tracks(db, playlistId: playlistId)
+            return (try Playlist.fetchOne(db, key: playlistId), tracks, tracks.playlistCoverHashes)
         }) { value in
             playlist = value.0
             tracks = value.1
+            songHashes = value.2
         }
     }
 }
@@ -257,6 +266,7 @@ struct PlaylistView: View {
 struct LovedSongsView: View {
     @Environment(AppModel.self) private var model
     @State private var tracks: [Track] = []
+    @State private var favouriteOrder: SortOrder = .reverse
 
     var body: some View {
         ScrollView {
@@ -265,7 +275,7 @@ struct LovedSongsView: View {
                     LovedSongsCover()
                 } extra: {
                     PageMoreMenu {
-                        QueueMenuItems(source: .lovedSongs)
+                        QueueMenuItems(source: .lovedSongs, orderedTracks: tracks)
                         Divider()
                         Button("Export Playlist…", systemImage: "square.and.arrow.up") { model.playlistFiles.export(playlistId: nil) }
                     }
@@ -274,7 +284,13 @@ struct LovedSongsView: View {
                     PlaylistEmptyNote(title: "No Loved Songs", systemImage: "heart",
                                       message: "Songs you love (the heart in the player or Love in a song's menu) show up here.")
                 } else {
-                    TrackList(tracks: tracks, style: .playlist)
+                    Picker("Date Favourited", selection: $favouriteOrder) {
+                        Text("Newest First").tag(SortOrder.reverse)
+                        Text("Oldest First").tag(SortOrder.forward)
+                    }
+                    .fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    TrackList(tracks: tracks, style: .playlist, showsFavouriteDate: true)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -286,7 +302,12 @@ struct LovedSongsView: View {
             return true
         }
         .navigationTitle("Loved Songs")
-        .observing(model.database, id: 0, { try LibraryDatabase.lovedTracks($0) }) { tracks = $0 }
+        .observing(model.database, id: favouriteOrder, { [favouriteOrder] db in
+            let loved = try LibraryDatabase.lovedTracks(db)
+            // The database already returns newest first. A stable sort preserves its tie-breaks.
+            guard favouriteOrder == .forward else { return loved }
+            return loved.sorted(using: KeyPathComparator(\Track.dateFavourited, comparator: FavouriteDateComparator(order: favouriteOrder)))
+        }) { tracks = $0 }
     }
 }
 

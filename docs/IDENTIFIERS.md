@@ -41,5 +41,5 @@ The product name is `nu-music` on macOS (no `PRODUCT_NAME` override: the built a
    suffix of it).
 2. Never rename a legacy identifier unless the data behind it is migrated (keychain items copied, files re-typed, the
    login item re-registered) and the old name still works for what is already out there.
-3. The GitHub repository is `acts-seven/groovelight` (the git remote and the Sparkle feed); older
-   `irwingbraga/groovelight` links redirect there.
+3. The GitHub repository is `acts-seven/groovelight` (the git remote and the Sparkle feed). Use the fork for support and release links.
+   `irwingbraga/groovelight` is the separate upstream project.

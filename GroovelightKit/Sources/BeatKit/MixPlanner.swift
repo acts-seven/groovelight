@@ -66,8 +66,9 @@ public enum MixPlanner {
         let desired = min(max(0.5, crossfade), duration / 2)
         let phrase = max(0.1, outgoing.secondsPerPhrase)
         let target = duration - desired
-        let index = Int(((target - outgoing.firstBeat) / phrase).rounded(.down))
-        var start = max(0, outgoing.firstBeat + Double(index) * phrase)
+        let origin = outgoing.barTime(outgoing.phraseStartBar)
+        let index = Int(((target - origin) / phrase).rounded(.down))
+        var start = max(0, origin + Double(index) * phrase)
         // We've passed that boundary: use the next one, or start now if the song is about to end.
         if start < time - 0.12 {
             start = outgoing.nextPhrase(after: time)
@@ -76,7 +77,7 @@ public enum MixPlanner {
         let length = min(crossfade, max(0.5, duration - start))
         return MixPlan(tempoRatio: ratio,
                        crossfadeStart: max(time, start),
-                       incomingStart: incoming.nextPhrase(after: 0),
+                       incomingStart: incoming.phraseBoundary(atOrAfter: 0),
                        crossfadeDuration: length,
                        phraseBeats: outgoing.beatsPerBar * outgoing.barsPerPhrase,
                        bassSwapProgress: 0.5,
@@ -92,7 +93,7 @@ public enum MixPlanner {
         let length = max(0.5, min(crossfade, outgoing.secondsPerPhrase))
         return MixPlan(tempoRatio: ratio,
                        crossfadeStart: outgoing.nextPhrase(after: time),
-                       incomingStart: incoming.nextPhrase(after: 0),
+                       incomingStart: incoming.phraseBoundary(atOrAfter: 0),
                        crossfadeDuration: length,
                        phraseBeats: outgoing.beatsPerBar * outgoing.barsPerPhrase,
                        bassSwapProgress: 0.5,
@@ -125,7 +126,7 @@ public enum MixPlanner {
         let length = Double(bars) * bar
         // The last boundary a complete phrase may end on, then back up one whole phrase onto the phrase grid.
         var start = outgoing.barIndex(at: duration) - bars
-        start -= ((start % bars) + bars) % bars
+        start -= (((start - outgoing.phraseStartBar) % bars) + bars) % bars
         guard start >= max(0, outgoing.barIndex(atOrAfter: time)) else { return nil }
         let crossfadeStart = outgoing.barTime(start)
         guard crossfadeStart >= 0, crossfadeStart + length <= duration + tolerance else { return nil }

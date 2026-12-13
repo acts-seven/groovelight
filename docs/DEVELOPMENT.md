@@ -142,8 +142,8 @@ APP=build/DebugUnsandboxed/Build/Products/Debug/Groovelight.app/Contents/MacOS/G
 "$APP" -GLDebugTour /tmp/tour -GLDebugSyncFolder "$L" -GLDebugSyncImage vol.dmg -GLDebugTourSync volume   # drive unplugged and plugged back (image of a volume "GLSyncTest" with Music/Source/*.flac)
 "$APP" -GLDebugTour /tmp/tour -GLDebugTourHold artist [-GLDebugArtist Name]   # opens an artist page and writes the window frame to WINDOW (then: screencapture -R$(cat /tmp/tour/WINDOW) out.png)
 "$APP" -GLDebugTour /tmp/tour -GLDebugTourHold hover [-GLDebugArtist Name]   # artist page held up 12 s; writes TOOLBAR and POINTS (song rows) for a pointer-moving script (needs Accessibility for the terminal)
-"$APP" -GLDebugTour /tmp/tour -GLDebugTourPlayback YES   # crossfade, speed, sleep timer (end of song, minutes) and loudness measuring on the library
-"$APP" -GLDebugTour /tmp/tour -GLDebugTourHold playback   # Settings, Playback with crossfade, Sound Check, speed and a sleep timer on (writes WINDOW)
+"$APP" -GLDebugTour /tmp/tour -GLDebugTourPlayback YES   # Auto Mix, speed, sleep timer (end of song, minutes) and loudness measuring on the library
+"$APP" -GLDebugTour /tmp/tour -GLDebugTourHold playback   # Settings, Playback with Auto Mix, Sound Check, speed and a sleep timer on (writes WINDOW)
 "$APP" -GLDebugTour /tmp/tour -GLDebugTourHold bitperfect -GLDebugAlbum "Name"   # bit-perfect on, plays the album, writes BITPERFECT (device vs file) and WINDOW; turns it back off
 "$APP" -GLDebugTour /tmp/tour -GLDebugTourHold readme -GLDebugDevice "FIIO M11"   # stages the README screenshots: SHOT-n names and WINDOWID-n windows for screencapture -l (see below)
 "$APP" -GLDebugDataDir /path/to/folder           # use another library folder (database and artwork), e.g. the performance library

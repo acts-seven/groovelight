@@ -47,26 +47,10 @@ struct GeneralSettings: View {
                 }
             }
             Section {
-                Button(model.appleMusic.isWorking ? "Importing…" : "Import Favourites from Apple Music") {
-                    Task { await model.appleMusic.importFavorites() }
-                }
-                .disabled(model.appleMusic.isWorking)
-                if !model.appleMusic.report.isEmpty {
-                    Text(model.appleMusic.report)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Apple Music")
-            } footer: {
-                Text("Loving a song here is mirrored back to Music.app, so favourites still reach your iPhone.")
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Button("Import Favourites from Library.xml…") {
+                Button(model.xmlImporter.isWorking ? "Importing Favourites…" : "Import Favourites from XML…") {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [.xml]
-                    panel.message = "Choose a Music / iTunes Library.xml export."
+                    panel.message = "Choose a Music or iTunes library XML export to add favourites to nu-music."
                     guard panel.runModal() == .OK, let url = panel.url else { return }
                     Task { await model.xmlImporter.importFavorites(from: url, database: model.database) }
                 }
@@ -74,17 +58,17 @@ struct GeneralSettings: View {
                 if !model.xmlImporter.report.isEmpty {
                     Text(model.xmlImporter.report).font(.footnote).foregroundStyle(.secondary)
                 }
-                Button(model.appleMusic.isWorking ? "Working…" : "Copy All Favourites to Apple Music") {
-                    Task { await model.appleMusic.mirrorAllFavorites() }
+                Button(model.appleMusicMirror.isWorking ? "Copying…" : "Copy Favourites to Apple Music") {
+                    Task { await model.appleMusicMirror.mirrorFavorites() }
                 }
-                .disabled(model.appleMusic.isWorking)
-                if !model.appleMusic.report.isEmpty {
-                    Text(model.appleMusic.report).font(.footnote).foregroundStyle(.secondary)
+                .disabled(model.appleMusicMirror.isWorking)
+                if !model.appleMusicMirror.report.isEmpty {
+                    Text(model.appleMusicMirror.report).font(.footnote).foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Recover Favourites")
+                Text("Favourites")
             } footer: {
-                Text("The XML recovers the favourites Apple Music no longer shows; copying them back restores iPhone sync.")
+                Text("Import from an Apple Music or iTunes XML file without opening Music. Existing favourites keep their dates. New favourites use the import date. Copying them back to Apple Music restores your iPhone's favourites.")
                     .foregroundStyle(.secondary)
             }
             CommandLineSection()
@@ -107,7 +91,12 @@ private struct CommandLineSection: View {
     }
 
     private let claudeCode = "claude mcp add groovelight -- /usr/local/bin/groovelight mcp"
-    private let releases = URL(string: "https://github.com/irwingbraga/groovelight/releases/latest")!
+    private var desktopConfiguration: String? {
+        let tool = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/groovelight").path
+        let configuration: [String: Any] = ["mcpServers": ["nu-music": ["command": tool, "args": ["mcp"]]]]
+        let data = try? JSONSerialization.data(withJSONObject: configuration, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return data.flatMap { String(data: $0, encoding: .utf8) }
+    }
 
     var body: some View {
         Section {
@@ -123,9 +112,8 @@ private struct CommandLineSection: View {
                 .foregroundStyle(.secondary)
         }
         Section {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Claude Desktop: download Groovelight.mcpb from the latest release and open it to install the extension.")
-                Link("Get the Claude Desktop Extension", destination: releases)
+            if let desktopConfiguration {
+                CopyableCommand(title: "Claude Desktop: add this server to your configuration, then restart Claude.", command: desktopConfiguration)
             }
             CopyableCommand(title: "Claude Code: run (needs the command line tool above)", command: claudeCode)
         } header: {

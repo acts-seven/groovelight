@@ -34,6 +34,25 @@ struct LibraryDatabaseTests {
         return database
     }
 
+    @Test func progressIndexesRespectLocksFailuresAndLoudnessTags() throws {
+        let database = try Self.seeded()
+        try database.writer.write { db in
+            try db.execute(sql: """
+                UPDATE track SET tempoAnalysisVersion=2, tempoCheckedAt=CURRENT_TIMESTAMP, loudnessCheckedAt=CURRENT_TIMESTAMP;
+                UPDATE track SET tempoAnalysisVersion=1 WHERE id=1;
+                UPDATE track SET tempoCheckedAt=NULL, gridLocked=1, replayGainTrackGain=0 WHERE id=2;
+                UPDATE track SET tempoCheckedAt=NULL, tempoFailedAt=CURRENT_TIMESTAMP, loudnessCheckedAt=NULL WHERE id=3;
+                """)
+            let tempo = try LibraryDatabase.tempoProgress(db)
+            let loudness = try LibraryDatabase.loudnessProgress(db)
+            let pending = try LibraryDatabase.trackIdsNeedingTempo(db, limit: 10)
+            let quiet = try LibraryDatabase.trackIdsNeedingLoudness(db, limit: 10)
+            #expect(tempo.measured == 3 && tempo.failed == 1 && tempo.total == 6)
+            #expect(loudness.measured == 4 && loudness.total == 5)
+            #expect(pending == [1] && quiet == [3])
+        }
+    }
+
     @Test func groupsAlbumsAndArtists() throws {
         let database = try Self.seeded()
         let albums = try database.writer.read { try LibraryDatabase.albums($0, sort: .title) }
@@ -113,6 +132,35 @@ struct LibraryDatabaseTests {
         #expect(radiohead.albums.map(\.title) == ["OK Computer"])
     }
 
+    @Test func indexedSearchPreservesRankingLimitsAndLiveSongRows() throws {
+        let database = try Self.seeded()
+        let index = try database.writer.read { try LibrarySearchIndex($0) }
+        try database.writer.read { db in
+            let mixed = try index.search(db, query: "RÁDIOHEAD comp")
+            #expect(mixed.albums.map(\.title) == ["OK Computer"])
+            let tied = try index.search(db, query: "beatles")
+            #expect(tied.albums.map(\.title) == ["Abbey Road", "Revolver"])
+            let limited = try index.search(db, query: "beatles", limit: 1)
+            #expect(limited.albums.map(\.title) == ["Abbey Road"])
+            #expect(limited.songs.count == 1)
+            let zero = try index.search(db, query: "beat", limit: 0)
+            let punctuation = try LibraryDatabase.searchSongs(db, query: " ! ")
+            let songs = try LibraryDatabase.searchSongs(db, query: "beatles")
+            #expect(zero.isEmpty)
+            #expect(punctuation.isEmpty)
+            #expect(songs == tied.songs)
+        }
+        try database.writer.write { db in
+            try db.execute(sql: "UPDATE track SET title = 'Blue Submarine' WHERE title = 'Yellow Submarine'")
+        }
+        try database.writer.read { db in
+            let old = try index.search(db, query: "beat yell")
+            let updated = try index.search(db, query: "beat blue")
+            #expect(old.songs.isEmpty)
+            #expect(updated.songs.map(\.title) == ["Blue Submarine"])
+        }
+    }
+
     @Test func searchMatcherScores() {
         let matcher = SearchMatcher("ok comp")
         #expect(matcher.score("OK Computer") == 1)
@@ -145,6 +193,16 @@ struct LibraryDatabaseTests {
         try database.addTracks([ids[0]], toPlaylist: playlist.id!)
         let tracks = try database.writer.read { try LibraryDatabase.tracks($0, playlistId: playlist.id!) }
         #expect(tracks.compactMap(\.id) == ids + [ids[0]])
+    }
+
+    @Test func stalePlaylistDropRollsBackTheWholeBatch() throws {
+        let database = try Self.seeded()
+        let ids = try database.writer.read { try Int64.fetchAll($0, sql: "SELECT id FROM track ORDER BY id LIMIT 2") }
+        let playlist = try database.createPlaylist(named: "Drop", trackIds: [ids[0]])
+        let id = try #require(playlist.id)
+        #expect(throws: (any Error).self) { try database.addTracks([ids[1], -1], toPlaylist: id) }
+        let after = try database.writer.read { try LibraryDatabase.tracks($0, playlistId: id) }
+        #expect(after.compactMap(\.id) == [ids[0]])
     }
 
     @Test func albumKeyIgnoresCaseAndLeadingThe() {

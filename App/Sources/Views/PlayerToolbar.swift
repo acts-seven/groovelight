@@ -2,30 +2,56 @@ import LibraryKit
 import PlayerCore
 import SwiftUI
 
-/// Thin progress bar that grows when hovered and can be dragged to seek.
+/// Keep seeking available while the decoder reads the track or if the file is unavailable.
 struct ScrubBar: View {
+    var item: PlayableItem?
     var value: Double
     var duration: Double
     var isActive: Bool
     var onChange: (Double, Bool) -> Void
+    @Environment(AppModel.self) private var model
+    @State private var loaded: (source: WaveformSource, wave: SourceWaveform)?
 
     var body: some View {
+        let source = item.map(WaveformSource.init)
+        let wave = source == loaded?.source ? loaded?.wave : nil
+        let length = wave?.duration ?? (duration > 0 ? duration : 1)
+        let time = min(length, max(0, value))
         GeometryReader { geometry in
-            let fraction = min(max(value / duration, 0), 1)
-            ZStack(alignment: .leading) {
-                Capsule().fill(.primary.opacity(0.15))
-                Capsule().fill(.primary.opacity(0.7))
-                    .frame(width: geometry.size.width * fraction)
+            Group {
+                if let wave {
+                    TrackWaveformCanvas(wave: wave, range: 0..<length, grid: nil, cue: nil, lastKick: nil,
+                                        selection: nil, playhead: time, shadePlayed: true)
+                        .opacity(isActive ? 1 : 0.9)
+                } else {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.primary.opacity(0.15))
+                        Capsule().fill(.primary.opacity(0.7))
+                            .frame(width: geometry.size.width * time / length)
+                    }
+                    .frame(height: isActive ? 5 : 3)
+                }
             }
-            .frame(height: isActive ? 5 : 3)
             .frame(maxHeight: .infinity)
             .contentShape(.rect)
             .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
-                onChange(min(max(drag.location.x / geometry.size.width, 0), 1) * duration, false)
+                onChange(min(max(drag.location.x / max(1, geometry.size.width), 0), 1) * length, false)
             }.onEnded { drag in
-                onChange(min(max(drag.location.x / geometry.size.width, 0), 1) * duration, true)
+                onChange(min(max(drag.location.x / max(1, geometry.size.width), 0), 1) * length, true)
             })
             .animation(.snappy(duration: 0.15), value: isActive)
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(formatDuration(time)) of \(formatDuration(length))")
+        .accessibilityAdjustableAction { direction in
+            onChange(min(length, max(0, time + (direction == .increment ? 5 : -5))), true)
+        }
+        .task(id: source, priority: .utility) {
+            loaded = nil
+            guard let source, let wave = try? await source.loadOverview(in: model.database),
+                  !Task.isCancelled else { return }
+            loaded = (source, wave)
         }
     }
 }

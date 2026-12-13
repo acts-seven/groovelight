@@ -65,7 +65,12 @@ enum Runner {
     static func execute(_ request: ControlRequest, output: OutputOptions) throws {
         try ensureRunning()
         let progress = ProgressLine()
-        let reply = try ControlClient.run(request) { update in
+        // A search is usually ready well before the next progress update for a file operation.
+        let interval: TimeInterval = switch request {
+        case .search: 0.02
+        default: 0.25
+        }
+        let reply = try ControlClient.run(request, interval: interval) { update in
             for message in update.messages { progress.print(message) }
             if let current = update.progress { progress.show(current) }
         }

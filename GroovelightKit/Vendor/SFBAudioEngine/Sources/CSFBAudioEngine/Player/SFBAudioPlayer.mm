@@ -77,6 +77,8 @@ NSErrorDomain const SFBAudioPlayerErrorDomain = @"org.sbooth.AudioEngine.AudioPl
 
 - (BOOL)playDecoder:(id<SFBPCMDecoding>)decoder error:(NSError **)error {
     NSParameterAssert(decoder != nil);
+    _player->songOriginSeconds_.store(NAN);
+    _player->firstRenderedHostTime_.store(0);
     if (!_player->enqueueDecoder(decoder, true, error)) {
         return NO;
     }
@@ -128,6 +130,16 @@ NSErrorDomain const SFBAudioPlayerErrorDomain = @"org.sbooth.AudioEngine.AudioPl
 
 // MARK: - Playback Control
 
+- (uint64_t)scheduledRenderHostTime { return _player->startHostTime_.load(); }
+- (void)setScheduledRenderHostTime:(uint64_t)time { _player->startHostTime_.store(time); }
+- (uint64_t)firstRenderedHostTime { return _player->firstRenderedHostTime_.load(); }
+- (double)sourceRenderRate { return _player->renderRate_.load(); }
+- (void)setSourceRenderRate:(double)rate {
+    if (rate > 0 && std::isfinite(rate) && _player->renderRate_.exchange(rate) != rate)
+        _player->songOriginSeconds_.store(NAN);
+}
+- (uint64_t)hostTimeForSongTime:(NSTimeInterval)time { return _player->hostTimeForSongTime(time); }
+
 - (BOOL)playReturningError:(NSError **)error {
     return _player->play(error);
 }
@@ -142,6 +154,9 @@ NSErrorDomain const SFBAudioPlayerErrorDomain = @"org.sbooth.AudioEngine.AudioPl
 
 - (void)stop {
     _player->stop();
+    _player->startHostTime_.store(0);
+    _player->songOriginSeconds_.store(NAN);
+    _player->firstRenderedHostTime_.store(0);
 }
 
 - (BOOL)togglePlayPauseReturningError:(NSError **)error {

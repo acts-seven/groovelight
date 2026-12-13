@@ -137,6 +137,15 @@ NS_SWIFT_NAME(AudioPlayer)
 
 // MARK: - Playback Control
 
+/// Earliest device host time at which the source may consume its next decoded frame. Zero plays immediately.
+@property(nonatomic) uint64_t scheduledRenderHostTime;
+/// Observed device timestamp of the first frame after starting a decoder; zero before it renders.
+@property(nonatomic, readonly) uint64_t firstRenderedHostTime;
+/// Source seconds consumed per wall-clock second by the downstream processing graph.
+@property(nonatomic) double sourceRenderRate;
+/// Project a file position onto the device clock using the last rendered frame, or zero before audio starts.
+- (uint64_t)hostTimeForSongTime:(NSTimeInterval)time NS_SWIFT_NAME(hostTime(forSongTime:));
+
 /// Starts the `AVAudioEngine` and begins rendering audio
 /// - note: If the current playback state is `SFBAudioPlayerPlaybackStatePlaying` this method has no effect
 /// - parameter error: An optional pointer to an `NSError` object to receive error information

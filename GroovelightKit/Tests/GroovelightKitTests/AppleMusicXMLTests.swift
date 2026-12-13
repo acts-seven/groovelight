@@ -77,6 +77,42 @@ struct AppleMusicXMLTests {
         #expect(favorites.map(\.name) == ["Loved Song"])
     }
 
+    @Test func legacyLovedAndModernFlagsAreOneLocalImport() throws {
+        let url = try Self.writeSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let xml = Self.sample.replacingOccurrences(of: "<key>Favorited</key><true/>", with: "<key>Loved</key><true/>")
+            .replacingOccurrences(of: "<key>Favorited</key><false/>",
+                                  with: "<key>Favorited</key><false/><key>Loved</key><true/>")
+        try xml.write(to: url, atomically: true, encoding: .utf8)
+        #expect(try AppleMusicXML.favorites(from: url).map(\.name) == ["Loved Song"])
+    }
+
+    @Test func xmlImportAddsOncePreservesDatesAndAccountsForMissingFiles() throws {
+        let database = try LibraryDatabaseTests.seeded()
+        let songs = try database.trackLocations()
+        let old = Date(timeIntervalSince1970: 100)
+        let now = Date(timeIntervalSince1970: 200)
+        try database.setLoved(true, trackId: songs[0].id, at: old)
+        try database.setAppleMusicPersistentIDs([songs[1].id: "KNOWN"])
+        let xml = """
+        <plist><dict><key>Tracks</key><dict>
+        <key>1</key><dict><key>Persistent ID</key><string>KNOWN</string><key>Loved</key><true/></dict>
+        <key>2</key><dict><key>Persistent ID</key><string>KNOWN</string><key>Favorited</key><true/></dict>
+        <key>3</key><dict><key>Loved</key><true/></dict>
+        </dict></dict></plist>
+        """
+        let url = try Self.writeSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try xml.write(to: url, atomically: true, encoding: .utf8)
+        let first = try database.importAppleMusicFavorites(from: url, at: now)
+        #expect(first.found == 3 && first.added == 1 && first.unmatched == 1)
+        let second = try database.importAppleMusicFavorites(from: url)
+        #expect(second.added == 0)
+        let favorites = try database.writer.read { try LibraryDatabase.lovedTracks($0) }
+        #expect(favorites.first { $0.id == songs[0].id }?.lovedAt == old)
+        #expect(favorites.first { $0.id == songs[1].id }?.lovedAt == now)
+    }
+
     @Test func decodesLocationURLs() {
         #expect(AppleMusicXML.filePath(from: "file:///Volumes/Old%20Drive/A%20%26%20B/01%20Song.aif")
                 == "/Volumes/Old Drive/A & B/01 Song.aif")
@@ -143,8 +179,10 @@ struct AppleMusicDatabaseTests {
         let database = try LibraryDatabaseTests.seeded()
         let ids = try database.trackLocations().prefix(2).map(\.id)
         try database.setLoved(true, trackIds: Array(ids))
-        let loved = try database.lovedTrackPaths()
+        let loved = try database.writer.read { try LibraryDatabase.lovedTracks($0) }
         #expect(loved.count == 2)
-        #expect(try Set(loved) == Set(ids.map { try database.path(forTrackId: $0)! }))
+        #expect(Set(loved.compactMap(\.id)) == Set(ids))
+        #expect(try Set(loved.map { try database.path(forTrackId: $0.id!)! })
+                == Set(ids.map { try database.path(forTrackId: $0)! }))
     }
 }

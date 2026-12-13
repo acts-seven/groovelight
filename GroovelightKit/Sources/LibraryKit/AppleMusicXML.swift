@@ -52,7 +52,7 @@ public enum AppleMusicXML {
         try parse(url, favoritesOnly: false)
     }
 
-    /// Only the tracks flagged \`Favorited\`.
+    /// Music writes Favorited. Older iTunes exports use Loved instead.
     public static func favorites(from url: URL) throws -> [AppleMusicXMLTrack] {
         try parse(url, favoritesOnly: true)
     }
@@ -109,6 +109,7 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
 
     private var collected: [AppleMusicXMLTrack] = []
     private var current: AppleMusicXMLTrack?
+    private var hasModernFlag = false
     private var currentKey: String?
     private var text = ""
     /// Depth of the \`<dict>\` that holds the track entries (the one after \`<key>Tracks</key>\`).
@@ -128,12 +129,13 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
         text = ""
         if elementName == "dict" {
             depth += 1
-            if expectsTracksDict {
+            if expectsTracksDict, depth == 2 {
                 expectsTracksDict = false
                 isInTracks = true
                 tracksDictDepth = depth
             } else if isInTracks, depth == tracksDictDepth + 1 {
                 current = AppleMusicXMLTrack()
+                hasModernFlag = false
             }
         }
     }
@@ -150,7 +152,7 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
         switch elementName {
         case "key":
             currentKey = value
-            if value == "Tracks", depth > 0 { expectsTracksDict = true }
+            expectsTracksDict = value == "Tracks" && depth == 1
         case "string":
             apply(value)
         case "integer":
@@ -159,10 +161,14 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
             } else if currentKey == "Total Time", let milliseconds = Int64(value) {
                 apply(Double(milliseconds) / 1000)
             }
-        case "true":
-            if currentKey == "Favorited" { apply(true) }
-        case "false":
-            if currentKey == "Favorited" { apply(false) }
+        case "true", "false":
+            guard current != nil, depth == tracksDictDepth + 1 else { return }
+            if currentKey == "Favorited" {
+                hasModernFlag = true
+                current?.favorited = elementName == "true"
+            } else if currentKey == "Loved", !hasModernFlag {
+                current?.favorited = elementName == "true"
+            }
         case "dict":
             if let track = current, depth == tracksDictDepth + 1 {
                 if !favoritesOnly || track.favorited { collected.append(track) }
@@ -180,7 +186,7 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
     }
 
     private func apply<T>(_ value: T) {
-        guard var track = current else { return }
+        guard var track = current, depth == tracksDictDepth + 1 else { return }
         switch value {
         case let string as String:
             switch currentKey {
@@ -195,8 +201,6 @@ private final class LibraryXMLDelegate: NSObject, XMLParserDelegate {
             track.size = size
         case let seconds as Double:
             track.duration = seconds
-        case let flag as Bool:
-            track.favorited = flag
         default:
             break
         }

@@ -20,7 +20,7 @@ struct MiniPlayerView: View {
             header(item)
 
             VStack(spacing: 3) {
-                ScrubBar(value: time, duration: max(player.duration, 1), isActive: isHoveringScrubber && item != nil) { value, done in
+                ScrubBar(item: item, value: time, duration: player.duration, isActive: isHoveringScrubber && item != nil) { value, done in
                     if done {
                         player.seek(to: value)
                         scrubValue = nil
@@ -28,7 +28,7 @@ struct MiniPlayerView: View {
                         scrubValue = value
                     }
                 }
-                .frame(height: 10)
+                .frame(height: 14)
                 .onHover { isHoveringScrubber = $0 }
                 .disabled(item == nil)
                 HStack {

@@ -1,5 +1,5 @@
 import AVFAudio
-import BeatKit
+@testable import BeatKit
 import Foundation
 import Testing
 @testable import LibraryKit
@@ -10,6 +10,117 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct PlaybackTests {
+    @Test func launchRestoreOrdersCommandsAndHonoursNewSelections() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(1, albums: ["A", "B", "C"], in: directory)
+        var saved = PlayQueue()
+        saved.set([items[0]])
+        var attempts = 0
+        let controller = PlaybackController(startAudio: { _, _ in
+            attempts += 1
+            throw NSError(domain: "test", code: 1)
+        })
+        controller.beginQueueRestore()
+        controller.playLater([items[2]])
+        controller.playNext([items[1]])
+        controller.repeatMode = .all
+        controller.seek(to: 0.4)
+        #expect(controller.current == nil && attempts == 0)
+        controller.finishQueueRestore(saved, position: 0.2)
+        #expect(controller.queue.items == items)
+        #expect(controller.repeatMode == .all && controller.currentTime == 0.4 && attempts == 0)
+
+        let replacement = PlaybackController(startAudio: { _, _ in
+            attempts += 1
+            throw NSError(domain: "test", code: 1)
+        })
+        replacement.beginQueueRestore()
+        replacement.togglePlayPause()
+        replacement.play([items[2]], position: 0.25)
+        replacement.finishQueueRestore(saved, position: 0.2)
+        #expect(replacement.queue.items == [items[2]] && replacement.currentTime == 0.25)
+        #expect(attempts == 1)
+    }
+
+    @Test func deviceChangesDrainBeforeTheLatestStart() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(1, albums: ["A", "B"], in: directory)
+        var steps: [Int] = []
+        let controller = PlaybackController(startAudio: { _, _ in
+            steps.append(3)
+            throw NSError(domain: "test", code: 1)
+        })
+        controller.scheduleDeviceChange { await Task.yield(); steps.append(1); return true }
+        controller.play(items)
+        let last = controller.scheduleDeviceChange { steps.append(2); return true }
+        controller.play(items, startAt: 1, position: 0.25)
+        controller.engineStateChanged(deck: controller.deck, .playing)
+        #expect(controller.state == .stopped)
+        #expect(steps.isEmpty)
+        _ = await last.value
+        for _ in 0..<100 where steps.count < 3 { await Task.yield() }
+        #expect(steps == [1, 2, 3])
+        #expect(controller.queue.currentIndex == 1 && controller.currentTime == 0.25)
+    }
+
+    @Test func stoppedBackendErrorKeepsPositionAndReportsOnce() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(1, albums: ["A"], in: directory)
+        let controller = PlaybackController(startAudio: { _, _ in })
+        var failures = 0
+        controller.onOutputFailed = { _ in failures += 1 }
+        controller.play(items, position: 0.25)
+        #expect(controller.state == .playing)
+        for _ in 0..<2 { controller.engineError(deck: controller.deck, NSError(domain: "test", code: 1)) }
+        #expect(controller.state == .stopped && failures == 1)
+        #expect(controller.queue.currentIndex == 0 && controller.currentTime == 0.25)
+    }
+
+    @Test func failingOutputDoesNotSkipOrRescanTheLibrary() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(1, albums: ["A", "B"], in: directory)
+        var attempts = 0
+        let controller = PlaybackController(startAudio: { _, _ in
+            attempts += 1
+            throw NSError(domain: "com.apple.coreaudio.avfaudio", code: 2_003_329_396)
+        })
+        var badFiles = 0, reports = 0
+        controller.onItemFailed = { _ in badFiles += 1 }
+        controller.onOutputFailed = { _ in reports += 1 }
+        controller.play(items, position: 0.375)
+        #expect(controller.state == .stopped)
+        #expect(controller.queue.currentIndex == 0)
+        #expect(controller.currentTime == 0.375)
+        #expect(attempts == 1 && badFiles == 0 && reports == 1)
+        controller.togglePlayPause()
+        #expect(attempts == 2 && badFiles == 0 && reports == 2)
+        #expect(controller.queue.currentIndex == 0 && controller.currentTime == 0.375)
+    }
+
+    @Test func missingFilesAreBoundedAndDoNotTransferASeek() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(0.5, albums: ["A", "B"], in: directory)
+        try FileManager.default.removeItem(at: items[0].url)
+        let controller = PlaybackController(startAudio: { _, _ in throw CocoaError(.fileWriteUnknown) })
+        var failed: [Int64] = []
+        controller.onItemFailed = { failed.append($0.id) }
+        controller.play(items, position: 0.25)
+        #expect(failed == [items[0].id])
+        #expect(controller.queue.currentIndex == 1 && controller.currentTime == 0)
+        try FileManager.default.removeItem(at: items[1].url)
+        failed = []
+        controller.repeatMode = .all
+        controller.play(Array(repeating: items, count: 500).flatMap { $0 })
+        #expect(controller.state == .stopped)
+        #expect(failed.count == 3)
+        #expect(controller.lastError != nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func playsAndAdvancesGaplessly() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-play-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -64,8 +175,84 @@ struct PlaybackTests {
         items.map { item in
             PlayableItem(id: item.id, url: item.url, title: item.title, artist: item.artist, album: item.album,
                          duration: item.duration, albumKey: item.albumKey, trackGain: item.trackGain,
-                         bpm: bpm, beatPhase: 0, beatsPerBar: 4, barsPerPhrase: barsPerPhrase)
+                         bpm: bpm, beatPhase: 0, beatsPerBar: 4, barsPerPhrase: barsPerPhrase, gridLocked: true)
         }
+    }
+
+    @Test func firstSixteenBarsMustBeVerifiedAtTheActualSelectedCue() throws {
+        var item = PlayableItem(id: 1, url: URL(fileURLWithPath: "/unused"), title: "Pickup", artist: "", album: "",
+                                duration: 100, bpm: 120, beatPhase: 0, firstKick: 0.5, beatConfidence: 1,
+                                downbeatConfidence: 1, gridStability: "stable", phraseStartBar: 0)
+        let grid = try #require(item.measuredGrid)
+        let points = (0..<200).map { (beat: $0, residual: 0.0) }
+        let trend = TimingTrend.measure(points, first: 0, last: 199, period: 0.5, beatsPerBar: 4, sampleRate: 48_000, detectedEndpoints: (0, 0))
+        func evidence(at cue: Double, trackTrend: TimingTrend? = nil) -> OpeningVerification {
+            let onsets = (0..<64).map { cue + 0.5 * Double($0) }
+            var proof = OpeningVerification.measure(grid: grid, cue: cue, duration: item.duration, onsets: onsets,
+                                                    trackTrend: trackTrend ?? trend, sampleRate: 48_000)
+            let all = points.map { grid.beatTime($0.beat) }
+            proof.trackBeatEvidence = TrackBeatEvidence(grid: grid, onsets: all, observedKicks: all, sampleRate: 48_000)
+            return proof
+        }
+
+        #expect(item.verifiedOpening(cueAtFirstKick: true, preferPhrase: true) == nil)
+        #expect(!item.verifiesTrackTiming)
+        let shifted = points.map { (beat: $0.beat, residual: 0.070) }
+        let offsetTrend = TimingTrend.measure(shifted, first: 0, last: 199, period: 0.5, beatsPerBar: 4, sampleRate: 48_000, detectedEndpoints: (0.070, 0.070))
+        item.openingVerifications = [evidence(at: 2, trackTrend: offsetTrend)]
+        #expect(!item.verifiesTrackTiming)
+        let bar = evidence(at: 2)
+        #expect(bar.isVerified)
+        item.openingVerifications = [bar]
+        #expect(item.verifiesTrackTiming)
+        let barFallback = try #require(item.verifiedOpening(cueAtFirstKick: true, preferPhrase: true))
+        #expect(!barFallback.phrase && barFallback.cue == 2)
+        #expect(item.verifiesDeparture(at: 40, length: 32, into: barFallback, outgoingRate: 1, incomingRate: 1))
+        let displaced = points.map { grid.beatTime($0.beat) + ((80..<144).contains($0.beat) ? 0.070 : 0) }
+        var displacedProof = bar
+        displacedProof.trackBeatEvidence = TrackBeatEvidence(grid: grid, onsets: displaced, observedKicks: displaced, sampleRate: 48_000)
+        item.openingVerifications = [displacedProof]
+        #expect(!item.verifiesDeparture(at: 40, length: 32, into: barFallback, outgoingRate: 1, incomingRate: 1))
+        let shiftedFourMS = points.map { grid.beatTime($0.beat) + 0.004 }
+        var steadyOffset = bar
+        steadyOffset.trackBeatEvidence = TrackBeatEvidence(grid: grid, onsets: shiftedFourMS, observedKicks: shiftedFourMS, sampleRate: 48_000)
+        item.openingVerifications = [steadyOffset]
+        #expect(!item.verifiesDeparture(at: 40, length: 32, into: barFallback, outgoingRate: 1, incomingRate: 1))
+        let increasing = points.map { grid.beatTime($0.beat) + Double(min(63, max(0, $0.beat - 80))) * 0.00075 / 63 }
+        var driftingPair = bar
+        driftingPair.trackBeatEvidence = TrackBeatEvidence(grid: grid, onsets: increasing, observedKicks: increasing, sampleRate: 48_000)
+        item.openingVerifications = [driftingPair]
+        // A 0.4 ms rate error and 0.75 ms of source drift exceed the shared 1 ms budget.
+        let slower = 1 + 0.0004 / (63 * grid.secondsPerBeat)
+        #expect(!item.verifiesDeparture(at: 40, length: 32, into: barFallback, outgoingRate: 1, incomingRate: slower))
+        #expect(item.verifiesDeparture(at: 40, length: 32, into: barFallback, outgoingRate: 1, incomingRate: 1))
+        let decreasing = points.map { grid.beatTime($0.beat) - Double(min(63, max(0, $0.beat - 4))) * 0.00075 / 63 }
+        var opposite = barFallback
+        opposite.evidence?.trackBeatEvidence = TrackBeatEvidence(grid: grid, onsets: decreasing, observedKicks: decreasing, sampleRate: 48_000)
+        #expect(!item.verifiesDeparture(at: 40, length: 32, into: opposite, outgoingRate: 1, incomingRate: 1))
+
+        item.openingVerifications = [bar]
+        var next = item
+        next.id = 2
+        var queue = PlayQueue()
+        queue.set([item, next])
+        let player = PlaybackController()
+        player.isAutomixing = true
+        player.beatmatchEnabled = true
+        player.crossfadeDuration = 16
+        player.mixPhraseBars = 8
+        player.restore(queue.snapshot, items: [1: item, 2: next])
+        let eightBars = try #require(player.plannedTransition(at: 0))
+        #expect(eightBars.phaseAligned && eightBars.length == 16)
+        #expect(item.verifiedOpening(cueAtFirstKick: false, preferPhrase: true) == nil)
+        item.openingVerifications = [bar, evidence(at: 16)]
+        let phrase = try #require(item.verifiedOpening(cueAtFirstKick: true, preferPhrase: true))
+        #expect(phrase.phrase && phrase.cue == 16 && phrase.durationLimit == 32)
+        item.bpm = 120.1
+        #expect(!item.verifiesTrackTiming)
+        #expect(item.verifiedOpening(cueAtFirstKick: true, preferPhrase: true) == nil)
+        item.gridLocked = true
+        #expect(item.verifiedOpening(cueAtFirstKick: true, preferPhrase: true) != nil)
     }
 
     /// Plays `items` and returns when each started (seconds from the start) and when playback stopped.
@@ -133,7 +320,8 @@ struct PlaybackTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-phrase-next-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         // 120 BPM with one-bar phrases: a boundary every 2 s.
-        let items = Self.gridded(try Self.tones(8, albums: ["X", "Y"], in: directory), bpm: 120, barsPerPhrase: 1)
+        var items = Self.gridded(try Self.tones(8, albums: ["X", "Y"], in: directory), bpm: 120, barsPerPhrase: 1)
+        items[1].gridStability = "drifting" // The operator corrected and locked this grid.
         let player = PlaybackController()
         player.volume = 0
         player.beatmatchEnabled = true
@@ -193,6 +381,25 @@ struct PlaybackTests {
                 "playback should start at the first kick, was \\(player.currentTime)")
         player.stop()
 
+        let restored = PlaybackController()
+        restored.volume = 0
+        restored.restore(player.queue.snapshot, items: Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
+        restored.togglePlayPause()
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(restored.currentTime >= 2, "restoring without a saved position should apply the first-kick cue")
+        restored.stop()
+
+        let atZero = PlaybackController()
+        atZero.volume = 0
+        atZero.restore(player.queue.snapshot, items: Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }), position: 0)
+        atZero.togglePlayPause()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(atZero.currentTime < 1)
+        atZero.play(items, position: 0)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(atZero.currentTime < 1)
+        atZero.stop()
+
         // A position asked for (a queue taken over from another device) wins over the cue.
         player.play(items, position: 4.5)
         try await Task.sleep(for: .milliseconds(500))
@@ -200,46 +407,158 @@ struct PlaybackTests {
         player.stop()
     }
 
-    @Test(.timeLimit(.minutes(2))) func autoMixHoldsOneTempoAcrossSongs() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-master-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        // 120, 124 and 121 BPM: each within the stretch limit of the one before.
-        let tempos = [120.0, 124.0, 121.0]
-        // Long songs, so the automatic end-of-song mix cannot start while this test drives the mixes itself.
-        let items = try Self.tones(90, albums: ["X", "Y", "Z"], in: directory).enumerated().map { index, item in
-            PlayableItem(id: item.id, url: item.url, title: item.title, artist: item.artist, album: item.album,
-                         duration: item.duration, albumKey: item.albumKey, trackGain: item.trackGain,
-                         bpm: tempos[index], beatPhase: 0, beatsPerBar: 4, barsPerPhrase: 8)
-        }
+    /// Restore only the queue. Planning needs neither decoded files nor a playing deck.
+    private func autoMixQueue(incomingBPM: Double, hasGrid: Bool = true) -> PlaybackController {
+        let outgoing = PlayableItem(id: 1, url: URL(fileURLWithPath: "/unused-a"), title: "A", artist: "", album: "",
+                                    duration: 100, bpm: 120, beatPhase: 0, beatsPerBar: 4, barsPerPhrase: 8,
+                                    lastKick: 95.5, gridLocked: true)
+        let incoming = PlayableItem(id: 2, url: URL(fileURLWithPath: "/unused-b"), title: "B", artist: "", album: "",
+                                    duration: 100, bpm: incomingBPM, beatPhase: hasGrid ? 0 : nil,
+                                    beatsPerBar: 4, barsPerPhrase: 8, gridLocked: hasGrid)
+        var queue = PlayQueue()
+        queue.set([outgoing, incoming])
         let player = PlaybackController()
-        player.volume = 0
-        player.beatmatchEnabled = true
+        player.crossfadeDuration = 0
         player.isAutomixing = true
-        player.crossfadeDuration = 2
-        player.play(items)
-        try await Task.sleep(for: .milliseconds(400))
+        player.restore(queue.snapshot, items: [1: outgoing, 2: incoming])
+        return player
+    }
 
-        func mixAndWait() async throws {
-            player.next()
-            for _ in 0..<200 { if player.isMixing { break }; try await Task.sleep(for: .milliseconds(50)) }
-            for _ in 0..<400 { if !player.isMixing { break }; try await Task.sleep(for: .milliseconds(50)) }
+    @Test func pyroAutoMixAloneSchedulesSixteenBarsThroughTheLastKick() throws {
+        let player = autoMixQueue(incomingBPM: 124)
+        #expect(player.crossfadeDuration == 0)
+        #expect(!player.keyLockEnabled && !player.bassSwapEnabled)
+        let plan = try #require(player.plannedTransition(at: 0))
+        #expect(plan.phaseAligned && plan.phraseAligned)
+        #expect(plan.echoDelay == nil)
+        #expect(abs(plan.tempoRatio - 120.0 / 124.0) < 0.000001)
+        // 16 bars at 120 BPM end at 96 s, leaving the four seconds of silence out.
+        #expect(plan.outgoingStart == 64 && plan.length == 32)
+        #expect(plan.incomingStart == 0)
+        player.isAutomixing = false
+        #expect(player.plannedTransition(at: 0) == nil)
+    }
+
+    @Test func pyroIgnoresOldFadeLengthsAndKeepsShortSongsAudible() throws {
+        let player = autoMixQueue(incomingBPM: 124)
+        player.crossfadeDuration = 30
+        let plan = try #require(player.plannedTransition(at: 0))
+        #expect(plan.phaseAligned && plan.length == 32)
+        player.isAutomixing = false
+        #expect(player.crossfadeDuration == 0)
+        #expect(player.plannedTransition(at: 0) == nil)
+
+        var a = try #require(player.queue.current)
+        var b = try #require(player.queue.nextForSkip)
+        a.duration = 8
+        a.lastKick = nil
+        a.barsPerPhrase = 1
+        b.barsPerPhrase = 1
+        b.firstKick = 2
+        var queue = PlayQueue()
+        queue.set([a, b])
+        let short = PlaybackController()
+        short.isAutomixing = true
+        short.cueAtFirstKick = false
+        short.restore(queue.snapshot, items: [1: a, 2: b])
+        let brief = try #require(short.plannedTransition(at: 0))
+        #expect(brief.outgoingStart >= 4 && brief.outgoingStart + brief.length <= 8)
+        #expect(brief.phaseAligned && brief.incomingStart > 0)
+    }
+
+    @Test func pyroEchoIsReservedForKnownTempoJumps() throws {
+        let jump = autoMixQueue(incomingBPM: 180)
+        let echo = try #require(jump.plannedTransition(at: 0))
+        #expect(!echo.phaseAligned && !echo.phraseAligned && echo.tempoRatio == 1)
+        #expect(echo.echoDelay == 0.25) // Half of one outgoing beat.
+        #expect(echo.length > 0 && echo.length <= 3)
+
+        // The very same BPM tag without a beat grid cannot justify rhythmic effects.
+        let unverified = autoMixQueue(incomingBPM: 180, hasGrid: false)
+        let dry = try #require(unverified.plannedTransition(at: 0))
+        #expect(!dry.phaseAligned && !dry.phraseAligned && dry.tempoRatio == 1)
+        #expect(dry.echoDelay == nil)
+        #expect(dry.length > 0 && dry.length <= 4)
+        #expect(dry.outgoingStart + dry.length == 100) // The outro can continue past the last kick.
+    }
+
+    #if os(macOS)
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"] != nil), .timeLimit(.minutes(1)))
+    func pyroNextMixesFourBarsRestoresTempoThenEchoesAcrossAJump() async throws {
+        let rawID = try #require(ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"])
+        let output = OutputDevice(id: try #require(UInt32(rawID)))
+        try #require(output.name == "BlackHole 2ch", "This test requires a private BlackHole 2ch output.")
+        let directory = URL.temporaryDirectory.appending(path: "nu-pyro-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tones = try Self.tones(40, albums: ["X", "Y", "Z"], in: directory)
+        var items = Self.gridded(tones, bpm: 240, barsPerPhrase: 8)
+        items[1].bpm = 248
+        items[2].bpm = 180
+        let player = PlaybackController()
+        try player.routeOutput(to: output)
+        defer { player.stop() }
+        player.volume = 0.2
+        player.isAutomixing = true
+        player.play(items)
+
+        func wait(upTo seconds: Double, until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(condition(), "Playback timed out. Last error was \(player.lastError ?? "none")")
         }
 
-        // The second song comes in at 120/124 and stays at that matched speed.
-        try await mixAndWait()
+        player.repeatMode = .one
+        // A bar is one second. Next should not wait for the eight-second phrase.
+        try await wait(upTo: 3) { player.currentTime > 0.15 }
+        player.next()
+        let pending = try #require(player.pendingMixStart)
+        #expect(abs(pending - 1) < 0.001)
+        player.playLater([items[0]])
+        #expect(player.pendingMixStart == pending)
+        try await wait(upTo: 3) { player.isMixing }
+        let overlap = try #require(player.mixDisplay)
+        #expect(overlap.phaseAligned && !overlap.phraseAligned)
+        let renderError = try #require(overlap.renderStartError)
+        #expect(abs(renderError) <= 0.001)
+        #expect(overlap.echoDelay == nil && overlap.length == 4)
         #expect(player.queue.current?.id == 1)
-        let matched = player.deckMatchRates[player.currentDeckIndex]
-        #expect(abs(matched - 120.0 / 124.0) < 0.005, "it should come in on the pitch fader, rate was \(matched)")
-        #expect(abs(player.currentDeckRate - 120.0 / 124.0) < 0.005, "the set should stay at 120 BPM")
+        #expect(player.queue.nextForAutoAdvance?.id == 1)
+        player.repeatMode = .off
+        let matched = 240.0 / 248.0
+        #expect(abs(player.currentDeckRate - matched) < 0.0001)
+        try await wait(upTo: 5) { player.mixProgress >= 0.8 }
+        #expect(abs(player.currentDeckRate - matched) < 0.0001)
 
-        // The third song comes in matched to the set's tempo (120), not its own 121 BPM.
-        try await mixAndWait()
-        #expect(player.queue.current?.id == 2)
-        let matched2 = player.deckMatchRates[player.currentDeckIndex]
-        #expect(abs(matched2 - 120.0 / 121.0) < 0.005, "it should match the set tempo, rate was \(matched2)")
-        #expect(abs(player.currentDeckRate - 120.0 / 121.0) < 0.005, "the set should still be at 120 BPM")
-        player.stop()
+        try await wait(upTo: 2) { !player.isMixing }
+        let finished = ContinuousClock.now
+        let eightBars = 8 * 4 * 60.0 / 248.0
+        try await Task.sleep(for: .seconds(eightBars / 2))
+        #expect(player.currentDeckRate > matched + 0.005 && player.currentDeckRate < 0.995)
+        try await wait(upTo: 6) { player.currentDeckRate == 1 }
+        let recovery = ContinuousClock.now - finished
+        #expect(recovery >= .seconds(eightBars - 0.5) && recovery <= .seconds(eightBars + 0.5))
+
+        player.next()
+        try await wait(upTo: 2) { player.isMixing }
+        let jump = try #require(player.mixDisplay)
+        #expect(jump.echoDelay != nil && !jump.phaseAligned)
+        #expect(player.currentDeckRate == 1)
+        try await wait(upTo: 4) { !player.isMixing }
+        #expect(player.state == .playing && player.queue.current?.id == 2)
+        #expect(player.mixDisplay == nil && player.currentDeckRate == 1)
+
+        // The appended first song requests another echo. Disabling the mode
+        // while it runs must close the effect and restore gapless playback.
+        player.next()
+        try await wait(upTo: 2) { player.isMixing }
+        player.isAutomixing = false
+        #expect(!player.isMixing && player.pendingMixStart == nil)
+        #expect(player.currentDeckRate == 1 && player.mixDisplay == nil)
+        #expect(player.deckGains.allSatisfy { $0 == 0 })
     }
+    #endif
 
     @Test(.timeLimit(.minutes(2))) func aSongTooFarAwayIsNotStretched() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-far-\(UUID().uuidString)")
@@ -480,7 +799,7 @@ struct PlaybackTests {
     @Test(.timeLimit(.minutes(1))) func bitPerfectFollowsTheFileRate() async throws {
         guard let device = OutputDevice.systemDefault, device.supports(sampleRate: 48_000) else { return }
         let rates = device.availableSampleRates.map(\.lowerBound).filter { $0 != 48_000 }
-        guard let other = rates.first else { return }
+        guard let other = rates.first(where: { $0 == 44_100 }) ?? rates.first else { return }
         let original = device.sampleRate
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-bp-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -509,17 +828,27 @@ struct PlaybackTests {
         defer { player.stop(); player.bitPerfect = false }
         #expect(player.volume == (device.volume ?? player.volume), "the slider shows the device volume")
 
+        func wait(upTo seconds: Double, until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(condition(), "Timed out waiting for bit-perfect playback.")
+        }
+
         var rateAtStart: [Int64: Double] = [:]
         player.onItemStarted = { item in rateAtStart[item.id] = device.sampleRate }
         player.play([first, second])
-        try await Task.sleep(for: .milliseconds(400))
+        try await wait(upTo: 3) { rateAtStart[Int64(other)] != nil }
         #expect(device.sampleRate == other, "device at \(device.sampleRate) for a \(other) Hz file")
         #expect(player.output.isBitPerfect || !player.output.notes.isEmpty)
-        for _ in 0..<80 where player.state != .stopped { try await Task.sleep(for: .milliseconds(100)) }
-        // No crossfade in bit-perfect mode, and the device moved to 48 kHz for the second song.
         #expect(rateAtStart[Int64(other)] == other)
+        // No crossfade in bit-perfect mode, and the device moved to 48 kHz for the second song.
+        try await wait(upTo: 5) { rateAtStart[48_000] != nil }
         #expect(rateAtStart[48_000] == 48_000)
+        try await wait(upTo: 1) { player.lastError == nil }
         player.bitPerfect = false
+        try await wait(upTo: 3) { abs(device.sampleRate - original) < 1 }
         #expect(abs(device.sampleRate - original) < 1, "the device goes back to \(original) Hz")
         #expect(OutputDevice.systemDefault?.hogOwner != ProcessInfo.processInfo.processIdentifier)
     }
@@ -581,8 +910,8 @@ struct PlaybackTests {
         #expect(player.rate == 2)
     }
 
-    /// Key lock moves the tempo match from the pitch fader (varispeed) to the time pitch node (pitch preserved).
-    @Test(.timeLimit(.minutes(1))) func keyLockMovesTheTempoMatchToTheTimePitchNode() async throws {
+    /// Key lock cancels the pitch shift while both modes use the same sample clock.
+    @Test(.timeLimit(.minutes(1))) func keyLockCompensatesPitchAtTheMatchedRate() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-keylock-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let items = try Self.tones(8, albums: ["X", "Y"], in: directory).enumerated().map { index, item in
@@ -608,15 +937,15 @@ struct PlaybackTests {
         var index = player.currentDeckIndex
         // Turntable: the pitch fader does the match, the time pitch stays at the speed setting.
         #expect(abs(player.deckMatchRates[index] - 120.0 / 124.0) < 0.005)
-        #expect(abs(player.deckRates[index] - 1) < 0.001)
+        #expect(abs(player.deckPitchCorrections[index]) < 0.001)
         player.stop()
 
         player.keyLockEnabled = true
         try await mixOnce()
         index = player.currentDeckIndex
-        // Key lock: the time pitch node does the match, the pitch fader stays off.
-        #expect(abs(player.deckMatchRates[index] - 1) < 0.001)
-        #expect(abs(player.deckRates[index] - 120.0 / 124.0) < 0.005)
+        // The pitch shift is canceled in cents while the deck remains tempo matched.
+        #expect(abs(player.deckMatchRates[index] - 120.0 / 124.0) < 0.005)
+        #expect(abs(player.deckPitchCorrections[index] + 1200 * log2(120.0 / 124.0)) < 0.2)
         player.stop()
     }
 

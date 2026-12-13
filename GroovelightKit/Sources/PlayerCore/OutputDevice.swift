@@ -54,17 +54,30 @@ public struct OutputDevice: Sendable, Equatable {
     /// Returns whether the device now runs at that rate.
     @discardableResult
     public func switchTo(sampleRate rate: Double) -> Bool {
+        requestSampleRate(rate) && waitForSampleRate(rate, timeout: 0.75)
+    }
+
+    /// Submit the change separately so starting a song can suspend while the device settles.
+    func requestSampleRate(_ rate: Double) -> Bool {
         if abs(sampleRate - rate) < 1 { selectBestPhysicalFormat(at: rate); return true }
         guard supports(sampleRate: rate) else { return false }
         if !selectBestPhysicalFormat(at: rate) {
             var value = Float64(rate)
-            _ = Self.setProperty(id, kAudioDevicePropertyNominalSampleRate, &value)
+            return Self.setProperty(id, kAudioDevicePropertyNominalSampleRate, &value)
         }
-        return waitForSampleRate(rate, timeout: 0.75)
+        return true
+    }
+
+    func settled(at rate: Double) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: waitForSampleRate(rate, timeout: 0.75))
+            }
+        }
     }
 
     /// Waits for the device to report `rate`, woken by a nominal-sample-rate property listener instead of polling.
-    /// Bounded to `timeout` (the app calls this from the main actor). Falls back to a short bounded poll when the
+    /// Bounded to `timeout`. Falls back to a short bounded poll when the
     /// listener cannot be installed.
     private func waitForSampleRate(_ rate: Double, timeout: TimeInterval) -> Bool {
         guard abs(sampleRate - rate) >= 1 else { return true }
@@ -78,6 +91,8 @@ public struct OutputDevice: Sendable, Equatable {
             return abs(sampleRate - rate) < 1
         }
         defer { AudioObjectRemovePropertyListenerBlock(id, &address, queue, listener) }
+        // The notification may have landed between the first check and listener registration.
+        if abs(sampleRate - rate) < 1 { return true }
         let deadline = DispatchTime.now() + timeout
         while true {
             if settled.wait(timeout: deadline) == .timedOut { break }
@@ -119,6 +134,12 @@ public struct OutputDevice: Sendable, Equatable {
         var current = AudioStreamBasicDescription()
         let channels = Self.getProperty(stream, kAudioStreamPropertyPhysicalFormat, &current) ? Int(current.mChannelsPerFrame) : 2
         guard var format = Self.bestPhysicalFormat(formats.map(\.mFormat), rate: rate, channels: channels) else { return false }
+        if current.mSampleRate == format.mSampleRate, current.mFormatID == format.mFormatID,
+           current.mFormatFlags == format.mFormatFlags, current.mChannelsPerFrame == format.mChannelsPerFrame,
+           current.mBitsPerChannel == format.mBitsPerChannel, current.mBytesPerFrame == format.mBytesPerFrame,
+           current.mFramesPerPacket == format.mFramesPerPacket, current.mBytesPerPacket == format.mBytesPerPacket {
+            return true
+        }
         return Self.setProperty(stream, kAudioStreamPropertyPhysicalFormat, &format)
     }
 

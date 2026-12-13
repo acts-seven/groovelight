@@ -13,7 +13,7 @@ struct AutoMixPipelineTests {
     @Test(.timeLimit(.minutes(2))) func pickedSongIsPlannedOnThePhraseAndBlendedByTheCrossfader() async throws {
         // 1. A small library of measured songs: 120 to 125 BPM, one key, one genre.
         let database = try LibraryDatabaseTests.seeded()
-        let ids = try await database.trackLocations().map(\.id)
+        let ids = try database.trackLocations().map(\.id)
         try await database.writer.write { db in
             for (index, id) in ids.enumerated() {
                 try db.execute(sql: "UPDATE track SET bpm = ?, genre = ?, keyTonic = ?, keyMinor = ? WHERE id = ?",

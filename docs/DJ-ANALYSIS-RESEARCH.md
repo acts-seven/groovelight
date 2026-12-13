@@ -47,25 +47,50 @@ Accuracy comparisons (DJ TechTools, 2015 and earlier) found even the best apps a
 real-world electronic tracks, with Mixed In Key consistently ahead. Key detection is an
 estimation problem, not a solved one.
 
-## What nu-music does
+## Grid, cue and waveform verification in nu-music
 
-- Tempo: spectral-flux onset envelope, autocorrelation × Fourier magnitude with a gentle
-  132 BPM prior, quarter-frame comb phase, then downbeat novelty at 1/2/4/8 bars.
-- Key: peak whitening, HPCP with harmonic votes, 0.2 frame gate, edma profiles, minor tie-break.
-- Both come from one decode of at most 30 seconds per song, stored in the library
-  (bpm, beatPhase, bars/phrase, keyTonic, keyMinor) and stamped with tempoCheckedAt so a
-  stopped run resumes where it left off.
+Traktor's [grid tutorial](https://docs.native-instruments.com/ni-tech-manuals/traktor-pro-manual/en/advanced-usage-tutorials)
+places a downbeat marker at the attack and checks later passages for drift. The
+[rekordbox manual](https://cdn.rekordbox.com/files/20261125175011/rekordbox7.3.0_manual_EN.pdf#page=14)
+treats beatgrid, cue and phrase analysis as separate choices. These are documented
+behaviours. The vendor algorithm descriptions above are reconstructions.
 
-## Processing a whole library without draining the battery
+The macOS analyzer streams the playable region in sections, including the outro. It measures attack
+times against the source sample clock, evaluates recurring pulses at competing tempos and checks
+signed residuals over the song. A brief high-frequency onset followed by a low-frequency body can
+locate the start of a kick before its bass reaches full strength. A −60 dBFS silence floor excludes
+near-silence; local contrast allows detection over an already loud mix. Solo cueing uses the measured
+attack. Auto Mix also needs evidence for the musical boundary and a grid that holds through the overlap.
 
-Analysis of ~77k tracks is a long job, so it is built to be a good citizen:
+Full-track waveform peaks come from decoded samples. For a compressed overview, every sample
+contributes to the minimum and maximum of its time bucket. The detail view and bass overlay share
+the same source-frame origin as the grid. See the [BBC waveform generator](https://github.com/bbc/audiowaveform)
+and [onset backtracking](https://librosa.org/doc/main/generated/librosa.onset.onset_backtrack.html).
 
-- One song at a time, decoded once for both tempo and key, at most 30 seconds.
-- On AC power: utility priority. On battery: background priority, two seconds between songs,
-  and it stops entirely below 20% charge or in Low Power Mode.
-- It yields to playback (disk reads pause while music plays unless the file is already in memory).
-- Results are committed per song, so quitting the app loses nothing; tempoCheckedAt makes the
-  backlog resumable and the Settings row shows "N of M detected".
+For an accuracy check, pin track IDs and reserve a holdout before tuning. Mark attacks from audio
+with both grids hidden. Compare the old and new grids against the same marks in the opening, after
+breakdowns and through the last supported kick. Report coverage, signed error, octave disagreements
+and fallback alongside median and 95th-percentile absolute error. The fit's own residuals are diagnostic;
+the acceptance figures use independent references. Capture both decks on a shared output clock to
+separate analysis errors from transport timing. Existing version-2 library rows stay eligible for
+explicit re-detection without automatically entering a version-upgrade backlog.
+
+## Hearing an attack in a mix
+
+A short high-frequency click can identify the front of a kick, while the subsequent bass
+oscillations help distinguish it from a hat. A clap can have multiple closely spaced attacks,
+and a snare can have a pitched low body under the noise. A bass pluck can have both a click
+and a low body. The detector therefore also examines how the low cycles change pitch and
+level across the first 120 ms. A sliding bass and a long electronic kick can still be
+acoustically ambiguous. Controlled comparisons use the same kick, snare, clap, hat and bass
+stems alone, together and with the kick muted. Fraunhofer provides analogous annotated
+acoustic, sampled and synthesized drum recordings. [IDMT-SMT-Drums](https://www.idmt.fraunhofer.de/en/publications/datasets/drums.html)
+
+A 1 ms end-drift limit is a limit on *change* in offset. Identical drift can coexist with
+an early or late first cue. Measure the entrance separately and compare repeated, independently
+observed transients at the two ends. Track the uncertainty, extent of coverage and bar count
+alongside the measured change. The 16-bar transport test records the two source clocks and
+the musical attacks separately.
 
 ## Sources
 

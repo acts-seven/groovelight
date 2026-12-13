@@ -346,7 +346,7 @@ final class WirelessSyncService {
             // The device's queue, with the songs this Mac has (all of them, unless the library changed meanwhile).
             let tracks = (try? model.database.writer.read { db in try ids.compactMap { try LibraryDatabase.track(db, id: $0) } }) ?? []
             let start = ids.indices.contains(startAt) ? tracks.firstIndex { $0.id == ids[startAt] } ?? 0 : 0
-            model.play(tracks, startAt: start, shuffle: shuffle, position: position > 1 ? position : 0)
+            model.play(tracks, startAt: start, shuffle: shuffle, position: position > 0 ? position : nil)
         case .pause: player.pause()
         case .resume: player.state == .stopped ? player.togglePlayPause() : player.resume()
         case .next: player.next()

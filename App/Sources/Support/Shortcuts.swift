@@ -4,7 +4,9 @@ import SwiftUI
 
 /// A menu command with a keyboard shortcut the user can change in Settings, Shortcuts.
 enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
-    case playPause, next, previous, skipForward, skipBack, volumeUp, volumeDown, mute, shuffle, cycleRepeat, love, goToCurrentSong, mixNow
+    case playPause, next, previous, skipForward, skipBack, volumeUp, volumeDown, mute, shuffle, cycleRepeat, love, goToCurrentSong
+    // Keep existing custom shortcuts when replacing the old one-off mix command.
+    case autoMix = "mixNow"
     case search, home, recentlyAdded, artists, composers, albums, songs, genres, shelf, allPlaylists, lovedSongs, back
     case nowPlaying, lyrics, upNext, mixNext, visualizer, equalizer, mainWindow, biggerCovers, smallerCovers, defaultCoverSize
     case newPlaylist, newSmartPlaylist, importMusic, addFolder, fetchMissingInfo, backUp
@@ -19,7 +21,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
     var group: Group {
         switch self {
         case .playPause, .next, .previous, .skipForward, .skipBack, .volumeUp, .volumeDown, .mute, .shuffle, .cycleRepeat, .love,
-             .goToCurrentSong, .mixNow: .playback
+             .goToCurrentSong, .autoMix: .playback
         case .search, .home, .recentlyAdded, .artists, .composers, .albums, .songs, .genres, .shelf, .allPlaylists, .lovedSongs, .back: .navigation
         case .nowPlaying, .lyrics, .upNext, .mixNext, .visualizer, .equalizer, .mainWindow, .biggerCovers, .smallerCovers, .defaultCoverSize: .windows
         case .newPlaylist, .newSmartPlaylist, .importMusic, .addFolder, .fetchMissingInfo, .backUp: .library
@@ -40,7 +42,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .cycleRepeat: "Cycle Repeat Mode"
         case .love: "Love or Undo Love"
         case .goToCurrentSong: "Go to Current Song"
-        case .mixNow: "Mix to Next Now"
+        case .autoMix: "Auto Mix"
         case .search: "Search Library"
         case .home: "Home"
         case .recentlyAdded: "Recently Added"
@@ -88,7 +90,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .cycleRepeat: KeyboardShortcut("r")
         case .love: KeyboardShortcut("l", modifiers: [.command, .shift])
         case .goToCurrentSong: KeyboardShortcut("l")
-        case .mixNow: KeyboardShortcut("m", modifiers: [.command, .shift])
+        case .autoMix: KeyboardShortcut("m", modifiers: [.command, .shift])
         case .search: KeyboardShortcut("f")
         case .home: KeyboardShortcut("h", modifiers: [.command, .shift])
         case .recentlyAdded: KeyboardShortcut("1")

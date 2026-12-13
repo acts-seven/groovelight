@@ -30,7 +30,23 @@ struct PlayQueueTests {
         #expect(queue.nextForAutoAdvance?.id == 1)
         #expect(queue.advanceAfterEnd()?.id == 1)
         // Next button escapes repeat-one.
+        #expect(queue.nextForSkip?.id == 2)
         #expect(queue.skipForward()?.id == 2)
+    }
+
+    @Test func movingUpcomingSongsKeepsThePlayingOccurrence() {
+        var queue = PlayQueue()
+        let songs = Self.items(4)
+        queue.set([songs[0], songs[1], songs[0], songs[2], songs[3]], startAt: 2)
+        queue.move(fromOffsets: IndexSet(integer: 4), toOffset: 3)
+        #expect(queue.currentIndex == 2)
+        #expect(queue.nextForSkip?.id == 4)
+        queue.move(fromOffsets: IndexSet([0, 2]), toOffset: 5)
+        #expect(queue.currentIndex == 4)
+        #expect(queue.nextForSkip == nil)
+        queue.repeatMode = .one
+        #expect(queue.nextForSkip?.id == 2)
+        #expect(queue.nextForAutoAdvance?.id == 1)
     }
 
     @Test func shuffleKeepsStartFirstAndRestoresOrder() {
@@ -77,6 +93,51 @@ struct SeededGenerator: RandomNumberGenerator {
 }
 
 extension PlayQueueTests {
+    @Test func positionTicksAndMetadataLeaveSnapshotRevisionUnchanged() {
+        var queue = PlayQueue()
+        let items = Self.items(5)
+        queue.set(items)
+        let saved = queue.snapshot
+        let revision = queue.snapshotRevision
+        var correction = items[1]
+        correction.bpm = 128
+        queue.updateMetadata(correction)
+        queue.repeatMode = .off
+        queue.setShuffle(false)
+        queue.remove(at: 0) // Can't remove the current track.
+        _ = queue.jump(to: 0)
+        _ = queue.nextForAutoAdvance
+        #expect(queue.snapshot == saved)
+        #expect(queue.snapshotRevision == revision)
+        #expect(queue.items[1].bpm == 128)
+    }
+
+    @Test func persistedQueueChangesInvalidateSnapshotRevision() {
+        var queue = PlayQueue()
+        let items = Self.items(8)
+        func check(_ change: (inout PlayQueue) -> Void) {
+            let before = queue.snapshotRevision
+            change(&queue)
+            #expect(queue.snapshotRevision != before)
+        }
+        check { $0.set(Array(items.prefix(4))) }
+        check { $0.set(Array(items.prefix(5))) }
+        check { $0.playNext([items[5]]) }
+        check { $0.playLater([items[6]]) }
+        check { $0.move(fromOffsets: IndexSet(integer: 1), toOffset: 3) }
+        check { $0.remove(at: 1) }
+        check { $0.repeatMode = .all }
+        check { _ = $0.skipForward() }
+        check { _ = $0.advanceAfterEnd() }
+        check { $0.setShuffle(true) }
+        let saved = queue.snapshot
+        check { $0.removeUpcoming() }
+        let available = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        check { $0.restore(saved, items: available) }
+        #expect(queue.snapshot == saved)
+        check { $0.clear() }
+    }
+
     @Test func snapshotRestoresTheQueue() throws {
         var queue = PlayQueue()
         var generator = SeededGenerator(seed: 7)

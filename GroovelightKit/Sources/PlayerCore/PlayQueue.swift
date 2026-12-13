@@ -30,6 +30,134 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
     public var barsPerPhrase: Int?
     /// Where the first kick is (seconds): the cue a DJ starts the song from, after any intro without one.
     public var firstKick: TimeInterval?
+    public var lastKick: TimeInterval?
+    public var beatConfidence: Double?
+    public var downbeatConfidence: Double?
+    public var gridStability: String?
+    public var phraseStartBar: Int?
+    public var gridLocked: Bool?
+    public var openingVerifications: [OpeningVerification]?
+
+    /// Only measured stable grids and explicit user corrections can drive phase sync.
+    public var measuredGrid: BeatGrid? {
+        let locked = gridLocked == true
+        guard locked || (gridStability == "stable" && (beatConfidence ?? 0) >= 0.6),
+              let bpm, bpm.isFinite, bpm > 0, let beatPhase, beatPhase.isFinite else { return nil }
+        return BeatGrid(bpm: bpm, firstBeat: beatPhase, confidence: beatConfidence ?? 1,
+                        beatsPerBar: beatsPerBar ?? 4, barsPerPhrase: barsPerPhrase ?? 8,
+                        downbeatConfidence: downbeatConfidence, phraseStartBar: phraseStartBar ?? 0,
+                        isLocked: locked)
+    }
+
+    public var usesBarGrid: Bool {
+        measuredGrid != nil && (gridLocked == true || (downbeatConfidence ?? 0) >= 0.5)
+    }
+
+    public var usesPhraseGrid: Bool { usesBarGrid && (gridLocked == true || phraseStartBar != nil) }
+
+    private var timingEvidence: OpeningVerification? {
+        guard usesBarGrid, let grid = measuredGrid else { return nil }
+        return openingVerifications?.first { evidence in
+            guard evidence.isVerified, let trend = evidence.trackTrend, trend.verified,
+                  trend.detectedEndpointChange != nil, evidence.trackBeatEvidence != nil else { return false }
+            return abs(trend.firstSignedResidual) <= 0.015 && abs(trend.lastSignedResidual) <= 0.015 &&
+                evidence.beatsPerBar == grid.beatsPerBar && abs(evidence.bpm - grid.bpm) < 0.000001
+        }
+    }
+
+    var verifiesTrackTiming: Bool { gridLocked == true ? usesBarGrid : timingEvidence != nil }
+
+    struct MixOpening {
+        var cue: Double
+        var phrase: Bool
+        var durationLimit: Double
+        var grid: BeatGrid
+        var evidence: OpeningVerification?
+    }
+
+    /// Independent attacks on the actual outgoing beats must support the proposed
+    /// overlap. A steady but displaced grid, a silent outro, and a missed endpoint
+    /// cannot substantiate a phase-aligned mix.
+    func verifiesDeparture(at start: Double, length: Double, into opening: MixOpening,
+                           outgoingRate: Double, incomingRate: Double) -> Bool {
+        guard let grid = measuredGrid, outgoingRate > 0, incomingRate > 0 else { return false }
+        if grid.isLocked { return true }
+        guard let track = timingEvidence?.trackBeatEvidence,
+              let count = Int(exactly: ceil(length / grid.secondsPerBeat - 0.00001)),
+              (2...OpeningVerification.bars * grid.beatsPerBar).contains(count),
+              let first = Int(exactly: ((start - grid.firstBeat) / grid.secondsPerBeat).rounded()),
+              abs(grid.beatTime(first) - start) <= 0.001 else { return false }
+        let (last, overflow) = first.addingReportingOverflow(count - 1)
+        guard !overflow, let outgoing = track.trend(first: first, last: last, period: grid.secondsPerBeat,
+                                                   beatsPerBar: grid.beatsPerBar),
+              outgoing.verified, let outgoingChange = outgoing.detectedEndpointChange else { return false }
+        let index = first - track.firstBeat
+        let marks = Array(track.signedMicroseconds[index..<(index + count)])
+        let absolute = marks.compactMap { $0.map { abs(Double($0)) } }.sorted()
+        guard absolute.count * 8 >= count * 5,
+              absolute[Int(ceil(Double(absolute.count) * 0.95)) - 1] <= 35_000,
+              abs(outgoing.firstSignedResidual) <= 0.015, abs(outgoing.lastSignedResidual) <= 0.015 else { return false }
+        for quarter in 0..<4 {
+            let block = marks[(quarter * count / 4)..<((quarter + 1) * count / 4)]
+            let hits = block.compactMap { $0 }.sorted()
+            guard !hits.isEmpty, hits.count * 2 >= block.count, abs(Double(hits[hits.count / 2])) <= 15_000 else { return false }
+        }
+        if opening.grid.isLocked { return true }
+        guard let incomingTrack = opening.evidence?.trackBeatEvidence,
+              let incomingFirst = Int(exactly: ((opening.cue - opening.grid.firstBeat) / opening.grid.secondsPerBeat).rounded()) else { return false }
+        let (incomingLast, incomingOverflow) = incomingFirst.addingReportingOverflow(count - 1)
+        guard !incomingOverflow, let incoming = incomingTrack.trend(first: incomingFirst, last: incomingLast,
+                period: opening.grid.secondsPerBeat, beatsPerBar: opening.grid.beatsPerBar),
+              incoming.verified, let incomingChange = incoming.detectedEndpointChange else { return false }
+        // Residuals are measured against each source's own grid. On the render
+        // clock the two periods may also differ, even after rate matching.
+        let periodChange = (opening.grid.secondsPerBeat / incomingRate - grid.secondsPerBeat / outgoingRate)
+            * Double(count - 1)
+        func relative(_ input: Double, _ output: Double) -> Double {
+            periodChange + input / incomingRate - output / outgoingRate
+        }
+        let uncertainty = incoming.uncertainty / incomingRate + outgoing.uncertainty / outgoingRate
+        let precision = 2 / (track.sampleRate * outgoingRate) + 2 / (incomingTrack.sampleRate * incomingRate)
+        // A steady offset survives the drift checks. Check both ends of this
+        // actual pair in output seconds before trusting the shared grid.
+        let startOffset = incoming.firstSignedResidual / incomingRate - outgoing.firstSignedResidual / outgoingRate
+        let endOffset = relative(incoming.lastSignedResidual, outgoing.lastSignedResidual)
+        return max(abs(startOffset), abs(endOffset)) + precision <= 0.001
+            && abs(relative(incoming.projectedDrift, outgoing.projectedDrift)) + uncertainty <= 0.001
+            && abs(relative(incoming.firstToLastResidualChange, outgoing.firstToLastResidualChange)) + precision <= 0.001
+            && abs(relative(incomingChange, outgoingChange)) + precision <= 0.001
+    }
+
+    /// The incoming grid and its opening evidence come from the same analysis. A
+    /// different entry (even another downbeat of the same track) needs its own evidence.
+    func verifiedOpening(cueAtFirstKick: Bool, preferPhrase: Bool) -> MixOpening? {
+        guard usesBarGrid, let grid = measuredGrid else { return nil }
+        let kick = firstKick.flatMap { cueAtFirstKick && $0.isFinite && $0 >= 0 && $0 < duration ? $0 : nil }
+        for phrase in preferPhrase && usesPhraseGrid ? [true, false] : [false] {
+            let cue = OpeningVerification.cue(grid: grid, firstKick: kick, phrase: phrase)
+            guard cue.isFinite, cue >= 0, cue < duration else { continue }
+            if grid.isLocked { return MixOpening(cue: cue, phrase: phrase, durationLimit: duration - cue, grid: grid, evidence: nil) }
+            let beatCount = 16 * grid.beatsPerBar
+            let span = Double(beatCount) * grid.secondsPerBeat
+            guard duration - cue + 0.001 >= span else { continue }
+            if var proof = openingVerifications?.first(where: {
+                $0.isVerified && $0.openingTrend?.detectedEndpointChange != nil && $0.trackTrend?.detectedEndpointChange != nil &&
+                $0.beatCount == beatCount && $0.beatsPerBar == grid.beatsPerBar &&
+                abs($0.cue - cue) <= 0.001 && abs($0.bpm - grid.bpm) < 0.000001
+            }) {
+                if proof.trackBeatEvidence == nil, let method = proof.landmarkMethod {
+                    proof.trackBeatEvidence = openingVerifications?.first {
+                        $0.isVerified && $0.landmarkMethod == method && $0.bpm == proof.bpm &&
+                        $0.beatsPerBar == proof.beatsPerBar && $0.trackBeatEvidence != nil
+                    }?.trackBeatEvidence
+                }
+                guard proof.trackBeatEvidence != nil else { continue }
+                return MixOpening(cue: cue, phrase: phrase, durationLimit: span, grid: grid, evidence: proof)
+            }
+        }
+        return nil
+    }
+
     /// Detected musical key, for harmonic "Mix this next" suggestions.
     public var musicalKey: MusicalKey?
 
@@ -37,7 +165,10 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
                 startTime: TimeInterval? = nil, endTime: TimeInterval? = nil, sampleRate: Double? = nil, albumKey: String? = nil,
                 trackGain: Double? = nil, albumGain: Double? = nil, bitDepth: Int? = nil, bpm: Double? = nil,
                 beatPhase: TimeInterval? = nil, beatsPerBar: Int? = nil, barsPerPhrase: Int? = nil,
-                firstKick: TimeInterval? = nil, musicalKey: MusicalKey? = nil) {
+                firstKick: TimeInterval? = nil, lastKick: TimeInterval? = nil, beatConfidence: Double? = nil, downbeatConfidence: Double? = nil,
+                gridStability: String? = nil, phraseStartBar: Int? = nil, gridLocked: Bool? = nil,
+                openingVerifications: [OpeningVerification]? = nil,
+                musicalKey: MusicalKey? = nil) {
         self.id = id
         self.url = url
         self.title = title
@@ -56,6 +187,13 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
         self.beatPhase = beatPhase
         self.beatsPerBar = beatsPerBar
         self.barsPerPhrase = barsPerPhrase
+        self.beatConfidence = beatConfidence
+        self.downbeatConfidence = downbeatConfidence
+        self.gridStability = gridStability
+        self.phraseStartBar = phraseStartBar
+        self.gridLocked = gridLocked
+        self.openingVerifications = openingVerifications
+        self.lastKick = lastKick
         self.firstKick = firstKick
         self.musicalKey = musicalKey
     }
@@ -67,15 +205,30 @@ public enum RepeatMode: String, Codable, CaseIterable, Sendable {
 
 /// Ordered play queue with shuffle and repeat, plus an "Up Next" area for Play Next / Play Later.
 public struct PlayQueue: Sendable {
+    /// Compare within the same queue to avoid building full ID arrays for position-only saves.
+    /// Metadata edits leave the saved IDs and ordering intact.
+    public private(set) var snapshotRevision: UInt64 = 0
     /// Items in play order (already shuffled when shuffle is on).
     public private(set) var items: [PlayableItem] = []
     /// Original (unshuffled) order, used to restore when shuffle is turned off.
     private var originalOrder: [PlayableItem] = []
-    public private(set) var currentIndex: Int?
-    public var repeatMode: RepeatMode = .off
-    public private(set) var isShuffled = false
+    public private(set) var currentIndex: Int? {
+        didSet { if currentIndex != oldValue { snapshotRevision &+= 1 } }
+    }
+    public var repeatMode: RepeatMode = .off {
+        didSet { if repeatMode != oldValue { snapshotRevision &+= 1 } }
+    }
+    public private(set) var isShuffled = false {
+        didSet { if isShuffled != oldValue { snapshotRevision &+= 1 } }
+    }
 
     public init() {}
+
+    /// A corrected grid also belongs to copies in the original shuffle order.
+    mutating func updateMetadata(_ item: PlayableItem) {
+        for index in items.indices where items[index].id == item.id { items[index] = item }
+        for index in originalOrder.indices where originalOrder[index].id == item.id { originalOrder[index] = item }
+    }
 
     public var current: PlayableItem? {
         currentIndex.map { items[$0] }
@@ -94,6 +247,7 @@ public struct PlayQueue: Sendable {
 
     /// Replaces the queue and starts at `startIndex`.
     public mutating func set<G: RandomNumberGenerator>(_ newItems: [PlayableItem], startAt startIndex: Int, shuffle: Bool, using generator: inout G) {
+        snapshotRevision &+= 1
         originalOrder = newItems
         isShuffled = shuffle
         guard !newItems.isEmpty else {
@@ -148,17 +302,19 @@ public struct PlayQueue: Sendable {
         return current
     }
 
-    /// User pressed Next: repeat-one does not trap the user on the same track.
+    private var skipIndex: Int? {
+        guard let index = currentIndex else { return nil }
+        if index + 1 < items.count { return index + 1 }
+        return repeatMode == .off ? nil : 0
+    }
+
+    /// Next escapes Repeat One, including while a transition is being prepared.
+    public var nextForSkip: PlayableItem? { skipIndex.map { items[$0] } }
+
     @discardableResult
     public mutating func skipForward() -> PlayableItem? {
-        guard let index = currentIndex else { return nil }
-        if index + 1 < items.count {
-            currentIndex = index + 1
-        } else if repeatMode == .off {
-            return nil
-        } else {
-            currentIndex = 0
-        }
+        guard let skipIndex else { return nil }
+        currentIndex = skipIndex
         return current
     }
 
@@ -190,6 +346,7 @@ public struct PlayQueue: Sendable {
     }
 
     public mutating func playNext(_ newItems: [PlayableItem]) {
+        if !newItems.isEmpty { snapshotRevision &+= 1 }
         let insertAt = (currentIndex ?? -1) + 1
         items.insert(contentsOf: newItems, at: insertAt)
         originalOrder.append(contentsOf: newItems)
@@ -197,6 +354,7 @@ public struct PlayQueue: Sendable {
     }
 
     public mutating func playLater(_ newItems: [PlayableItem]) {
+        if !newItems.isEmpty { snapshotRevision &+= 1 }
         items.append(contentsOf: newItems)
         originalOrder.append(contentsOf: newItems)
         if currentIndex == nil, !items.isEmpty { currentIndex = 0 }
@@ -205,6 +363,7 @@ public struct PlayQueue: Sendable {
     /// Removes everything waiting after the song playing (Up Next); the playing song and what came before stay.
     public mutating func removeUpcoming() {
         guard let index = currentIndex, index + 1 < items.count else { return }
+        snapshotRevision &+= 1
         let removed = Set(items[(index + 1)...])
         items.removeSubrange((index + 1)...)
         originalOrder.removeAll { removed.contains($0) }
@@ -212,15 +371,26 @@ public struct PlayQueue: Sendable {
 
     public mutating func remove(at itemIndex: Int) {
         guard items.indices.contains(itemIndex), itemIndex != currentIndex else { return }
+        snapshotRevision &+= 1
         let removed = items.remove(at: itemIndex)
         if let original = originalOrder.firstIndex(of: removed) { originalOrder.remove(at: original) }
         if let index = currentIndex, itemIndex < index { currentIndex = index - 1 }
     }
 
     public mutating func move(fromOffsets source: IndexSet, toOffset destination: Int) {
-        let current = self.current
+        guard !source.isEmpty else { return }
+        snapshotRevision &+= 1
         items.move(fromOffsets: source, toOffset: destination)
-        if let current { currentIndex = items.firstIndex(of: current) }
+        // Follow the actual occurrence even if the same song appears in history.
+        guard let index = currentIndex else { return }
+        let insertion = destination - source.count(in: 0..<destination)
+        let before = source.count(in: 0..<index)
+        if source.contains(index) {
+            currentIndex = insertion + before
+        } else {
+            let remaining = index - before
+            currentIndex = remaining < insertion ? remaining : remaining + source.count
+        }
     }
 
     public mutating func setShuffle<G: RandomNumberGenerator>(_ enabled: Bool, using generator: inout G) {
@@ -260,21 +430,25 @@ public struct PlayQueue: Sendable {
     /// Rebuilds a saved queue from the items still available (songs removed since are dropped; when the current one
     /// is gone, the next remaining one becomes current).
     public mutating func restore(_ snapshot: Snapshot, items available: [Int64: PlayableItem]) {
+        snapshotRevision &+= 1
         var current: Int?
         var restored: [PlayableItem] = []
+        restored.reserveCapacity(snapshot.itemIds.count)
         for (index, id) in snapshot.itemIds.enumerated() {
             guard let item = available[id] else { continue }
             if current == nil, let saved = snapshot.currentIndex, index >= saved { current = restored.count }
             restored.append(item)
         }
         items = restored
-        originalOrder = snapshot.originalIds.compactMap { available[$0] }
+        // Most queues share the same order. Let the two arrays share storage until an edit.
+        originalOrder = snapshot.originalIds == snapshot.itemIds ? restored : snapshot.originalIds.compactMap { available[$0] }
         currentIndex = restored.isEmpty ? nil : min(current ?? 0, restored.count - 1)
         isShuffled = snapshot.isShuffled
         repeatMode = snapshot.repeatMode
     }
 
     public mutating func clear() {
+        snapshotRevision &+= 1
         items = []
         originalOrder = []
         currentIndex = nil

@@ -102,7 +102,7 @@ struct NowPlayingDeck: View {
     private var playlist: SkinPlaylist {
         let player = model.player
         let entries = player.queue.items.map { SkinPlaylist.Entry(title: $0.title, artist: $0.artist, duration: $0.duration) }
-        return SkinPlaylist(entries: entries, current: player.queue.currentIndex) { player.jump(toQueueIndex: $0) }
+        return SkinPlaylist(entries: entries, current: player.queue.currentIndex) { model.playQueueIndex($0) }
     }
 }
 

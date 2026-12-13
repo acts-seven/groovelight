@@ -150,6 +150,43 @@ public struct TrackMatcher: Sendable {
 }
 
 public extension LibraryDatabase {
+    /// Parse and index before starting the transaction so the player can write during long imports.
+    /// A missing file location can still match a previously seen ID.
+    func importAppleMusicFavorites(from url: URL, at date: Date = .now) throws
+        -> (found: Int, added: Int, unmatched: Int) {
+        let favorites = try AppleMusicXML.favorites(from: url)
+        guard !favorites.isEmpty else { return (0, 0, 0) }
+        let matcher = TrackMatcher(tracks: try trackLocations())
+        var unmatched = 0
+        var matches: [Int64: AppleMusicXMLTrack] = [:]
+        for entry in favorites {
+            guard let match = matcher.match(path: entry.filePath ?? "", fileSize: entry.size,
+                                            duration: entry.duration, persistentID: entry.persistentID) else {
+                unmatched += 1
+                continue
+            }
+            if matches[match.trackId]?.persistentID == nil { matches[match.trackId] = entry }
+        }
+        let added = try writer.write { db in
+            let love = try db.makeStatement(sql: """
+                UPDATE track SET isLoved = 1, lovedAt = ? WHERE id = ? AND isLoved = 0
+                """)
+            let remember = try db.makeStatement(sql: """
+                UPDATE track SET appleMusicPersistentID = ? WHERE id = ? AND appleMusicPersistentID IS NULL
+                """)
+            var count = 0
+            for (id, entry) in matches {
+                try love.execute(arguments: [date, id])
+                count += db.changesCount
+                if let identity = entry.persistentID, !identity.isEmpty {
+                    try remember.execute(arguments: [identity, id])
+                }
+            }
+            return count
+        }
+        return (favorites.count, added, unmatched)
+    }
+
     /// Matches an Apple Music export to the library and remembers each matched song's persistent id, so the next
     /// export still finds it after a move (the export's own paths go stale). Returns the matched local ids and how
     /// each track resolved.
@@ -201,7 +238,7 @@ public extension LibraryDatabase {
         }
     }
 
-    /// The path of one local track, for writing a favourite back to Apple Music.
+    /// The local file path for a library entry.
     func path(forTrackId id: Int64) throws -> String? {
         try writer.read { db in
             try String.fetchOne(db, sql: "SELECT path FROM track WHERE id = ?", arguments: [id])
@@ -213,8 +250,13 @@ public extension LibraryDatabase {
         try writer.read { db in try String.fetchAll(db, sql: "SELECT path FROM track") }
     }
 
-    /// Paths of all loved tracks, for mirroring favourites back to Apple Music in one pass.
-    func lovedTrackPaths() throws -> [String] {
-        try writer.read { db in try String.fetchAll(db, sql: "SELECT path FROM track WHERE isLoved = 1") }
+    /// Loved tracks with what Music can be searched by: the persistent id the import remembered (exact), and the
+    /// title plus byte size for songs it never saw.
+    func lovedTrackAppleMusicIdentities() throws -> [(persistentID: String?, title: String, fileSize: Int64)] {
+        try writer.read { db in
+            try Row.fetchAll(db, sql: "SELECT appleMusicPersistentID, title, fileSize FROM track WHERE isLoved = 1").map {
+                (persistentID: $0["appleMusicPersistentID"], title: $0["title"], fileSize: $0["fileSize"])
+            }
+        }
     }
 }

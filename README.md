@@ -127,7 +127,7 @@ Everything below is on the Mac and on Windows unless it says otherwise; the phon
 - On the Mac, automatic backups to a NAS or another disk, at night by default, with Groovelight's own login to the NAS, also while Groovelight is closed. The music library can be copied there too: only new and changed files, renamed ones moved, removed ones set aside for a while, never deleted at once. Play a folder from the NAS when its drive is lost, copy it back, or put back songs removed by mistake. See [docs/NAS.md](docs/NAS.md) (a UGREEN NAS as the example).
 
 ### Playback
-- Gapless playback, crossfade (1 to 12 s, keeping albums gapless if you like), playback speed with pitch kept, sleep timer (minutes or end of song).
+- Gapless playback, [Auto Mix](docs/BEATMATCH.md) with automatic beatmatching and early transitions on Next, pitch-preserving playback speed and a sleep timer.
 - Bit-perfect output: the device follows each song's sample rate and the deepest integer format, exclusive access on request (Core Audio hog mode on the Mac, WASAPI exclusive mode on Windows), device volume used instead of digital volume.
 - Sound Check: ReplayGain (track or album) and EBU R128 measurement for songs without tags.
 - Up Next queue with Play Next and Add to Up Next everywhere, shuffle, repeat one or all.

@@ -139,11 +139,11 @@ final class PlayerStore {
     }
 
     /// `position`: seconds into the first song (a queue taken over from the Mac); `paused`: shown there, not started.
-    func play(_ tracks: [Track], startAt index: Int = 0, shuffle: Bool = false, position: TimeInterval = 0, paused: Bool = false) {
+    func play(_ tracks: [Track], startAt index: Int = 0, shuffle: Bool = false, position: TimeInterval? = nil, paused: Bool = false) {
         guard !tracks.isEmpty else { return }
         let items = tracks.map(library.playable)
         withActiveSession { store in
-            store.controller.play(items, startAt: index, shuffle: shuffle, position: position > 1 ? position : 0)
+            store.controller.play(items, startAt: index, shuffle: shuffle, position: position)
             if paused { store.controller.pause() }
         }
     }

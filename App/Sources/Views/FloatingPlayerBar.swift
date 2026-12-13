@@ -62,10 +62,7 @@ struct FloatingPlayerBar: View {
             .clipped()
             .playerBarBackground()
             .contextMenu {
-                Button("Mix to Next Now" + model.shortcuts.hint(.mixNow)) { model.player.mixNextNow() }
-                Button(model.player.isAutomixing ? "Stop Auto Mix" : "Start Auto Mix") {
-                    model.setAutoMix(!model.player.isAutomixing)
-                }
+                Toggle("Auto Mix", isOn: Binding(get: { model.player.isAutomixing }, set: model.setAutoMix))
                 Menu("Player Bar Size") {
                     ForEach(PlayerBarDensity.allCases) { size in
                         Button {
@@ -135,7 +132,7 @@ struct TransportControls: View {
                 player.togglePlayPause()
             }
             .frame(width: 28)
-            BarButton(systemImage: "forward.fill", help: "Next" + model.shortcuts.hint(.next), size: 17) { player.next() }
+            BarButton(systemImage: "forward.fill", help: (player.isAutomixing ? "Mix into Next Song" : "Next") + model.shortcuts.hint(.next), size: 17) { player.next() }
             if density == .full {
                 BarButton(systemImage: player.repeatMode == .one ? "repeat.1" : "repeat", help: "Repeat" + model.shortcuts.hint(.cycleRepeat), isOn: player.repeatMode != .off) {
                     player.repeatMode = switch player.repeatMode {
@@ -145,14 +142,23 @@ struct TransportControls: View {
                     }
                 }
             }
-            if density != .compact {
-                BarButton(systemImage: "infinity",
-                          help: player.isAutomixing ? "Stop Automix" : "Start Automix",
-                          isOn: player.isAutomixing) {
-                    model.setAutoMix(!model.player.isAutomixing)
-                }
-            }
+            if density != .compact { AutoMixButton() }
         }
+    }
+}
+
+private struct AutoMixButton: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let enabled = model.player.isAutomixing
+        BarButton(systemImage: "infinity",
+                  help: (enabled ? "Turn Off Auto Mix" : "Turn On Auto Mix") + model.shortcuts.hint(.autoMix),
+                  isOn: enabled) {
+            model.setAutoMix(!enabled)
+        }
+        .accessibilityLabel("Auto Mix")
+        .accessibilityValue(enabled ? "On" : "Off")
     }
 }
 
@@ -253,7 +259,7 @@ private struct PlaybackProgressRow: View {
                 Text(item == nil ? "" : formatDuration(time))
                     .frame(width: 38, alignment: .trailing)
             }
-            ScrubBar(value: time, duration: max(player.duration, 1), isActive: isHovering && item != nil) { value, done in
+            ScrubBar(item: item, value: time, duration: player.duration, isActive: isHovering && item != nil) { value, done in
                 if done {
                     player.seek(to: value)
                     scrubValue = nil
@@ -261,7 +267,7 @@ private struct PlaybackProgressRow: View {
                     scrubValue = value
                 }
             }
-            .frame(height: 10)
+            .frame(height: 14)
             .disabled(item == nil)
             if density != .compact {
                 Text(item == nil ? "" : "-" + formatDuration(max(0, player.duration - time)))
@@ -291,7 +297,7 @@ private struct PlayerTools: View {
                           help: player.state == .playing ? "Pause" : "Play", size: 20) {
                     player.togglePlayPause()
                 }
-                BarButton(systemImage: "forward.fill", help: "Next" + model.shortcuts.hint(.next), size: 15) { player.next() }
+                BarButton(systemImage: "forward.fill", help: (player.isAutomixing ? "Mix into Next Song" : "Next") + model.shortcuts.hint(.next), size: 15) { player.next() }
             }
             PlaybackExtras(density: density)
             // Lyrics open in the side panel, like Up Next (Now Playing keeps its own lyrics button). The compact bar has
@@ -310,29 +316,26 @@ private struct PlayerTools: View {
     }
 }
 
-/// Shown in the bar only while active: the playback speed when it is not normal, and the sleep timer. Each opens a menu.
+/// Mix controls and playback status adapt to the space available in the bar.
 private struct PlaybackExtras: View {
     var density: FloatingPlayerBar.Density
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let player = model.player
-        // Full and medium bars have room; the compact one drops it like the other extras.
-        if density != .compact, player.current != nil {
-            DeckWaveforms()
-        }
-        BarButton(systemImage: "arrow.triangle.merge", help: "Mix This Next" + model.shortcuts.hint(.mixNext)) {
-            model.isShowingMixSuggestions = true
+        if density == .compact {
+            AutoMixButton()
+        } else {
+            if player.current != nil { DeckWaveforms() }
+            BarButton(systemImage: "arrow.triangle.merge", help: "Mix This Next" + model.shortcuts.hint(.mixNext)) {
+                model.isShowingMixSuggestions = true
+            }
         }
         if player.isMixing {
-            // How far through the overlap, and how much the incoming song is pitched.
-            let length = player.mixDisplay?.length ?? player.crossfadeDuration
-            let ratio = (player.mixDisplay?.tempoRatio ?? 1) - 1
-            Text("MIX \(formatDuration(player.mixProgress * length / max(Double(player.rate), 0.5)))"
-                 + (abs(ratio) > 0.0005 ? String(format: " · %+.1f%%", ratio * 100) : ""))
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            Text("Mixing")
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Color.brand)
-                .help("Beat-matched mix in progress" + (abs(ratio) > 0.0005 ? ": the next song is pitched \(String(format: "%+.1f", ratio * 100))%" : ""))
+                .help("Bringing in the next song")
         }
         if player.rate != 1, !player.bitPerfect {
             Menu {

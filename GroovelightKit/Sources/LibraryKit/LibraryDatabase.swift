@@ -339,6 +339,55 @@ public final class LibraryDatabase: Sendable {
                 t.add(column: "appleMusicPersistentID", .text)
             }
         }
+        migrator.registerMigration("v26-pulseQuality") { db in
+            // Existing records have unknown quality and correction history; no reanalysis is queued.
+            try db.alter(table: Track.databaseTableName) { t in
+                t.add(column: "lastKickAt", .double)
+                t.add(column: "gridStability", .text)
+                t.add(column: "beatConfidence", .double)
+                t.add(column: "downbeatConfidence", .double)
+                t.add(column: "phraseStartBar", .integer)
+                t.add(column: "gridLocked", .boolean)
+            }
+        }
+        migrator.registerMigration("v27-openingVerification") { db in
+            try db.alter(table: Track.databaseTableName) { $0.add(column: "openingVerifications", .text) }
+        }
+        migrator.registerMigration("v28-gridCorrections") { db in
+            try db.create(table: "gridCorrection") { t in
+                t.autoIncrementedPrimaryKey("id")
+                t.column("trackId", .integer).notNull().indexed().references("track", onDelete: .cascade)
+                t.column("savedAt", .datetime).notNull()
+                t.column("sourcePath", .text).notNull()
+                t.column("fileSize", .integer).notNull()
+                t.column("modifiedAt", .datetime).notNull()
+                t.column("startTime", .double)
+                t.column("endTime", .double)
+                t.column("priorAnalysisVersion", .integer)
+                t.column("priorLocked", .boolean).notNull()
+                for prefix in ["prior", "corrected"] {
+                    t.column(prefix + "BPM", .double)
+                    t.column(prefix + "Phase", .double)
+                    t.column(prefix + "Meter", .integer)
+                    t.column(prefix + "PhraseLength", .integer)
+                    t.column(prefix + "PhraseStart", .integer)
+                }
+            }
+        }
+        // Progress and "next ten" are queried repeatedly, including when the entire library is done.
+        migrator.registerMigration("v29-analysisIndexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX track_tempoMeasured ON track(tempoAnalysisVersion)
+                    WHERE tempoCheckedAt IS NOT NULL;
+                CREATE INDEX track_tempoFailed ON track(tempoFailedAt)
+                    WHERE tempoCheckedAt IS NULL AND tempoFailedAt IS NOT NULL;
+                CREATE INDEX track_tempoPending ON track(dateAdded)
+                    WHERE (tempoCheckedAt IS NULL OR tempoAnalysisVersion IS NULL OR tempoAnalysisVersion < 2)
+                    AND COALESCE(gridLocked, 0) = 0;
+                CREATE INDEX track_loudness ON track(loudnessCheckedAt, dateAdded)
+                    WHERE replayGainTrackGain IS NULL;
+                """)
+        }
         return migrator
     }
 

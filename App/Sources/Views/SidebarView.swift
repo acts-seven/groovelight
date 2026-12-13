@@ -17,7 +17,7 @@ struct SidebarView: View {
             Label("Search", systemImage: "magnifyingglass").tag(SidebarItem.search)
             Label("Home", systemImage: "house").tag(SidebarItem.home)
             Label("Dashboard", systemImage: "slider.horizontal.3").tag(SidebarItem.dashboard)
-                .help("Everything on one screen: the decks, the crossfader, Auto Mix, the queue, the output and the library")
+                .help("See what’s playing, Auto Mix, your queue, audio output and library status")
             Section("Library") {
                 Label("Recently Added", systemImage: "clock").tag(SidebarItem.recentlyAdded)
                 Label("Artists", systemImage: "music.microphone").tag(SidebarItem.artists)
@@ -115,10 +115,7 @@ struct SidebarView: View {
                             Button("Delete Playlist", role: .destructive) { model.deletePlaylist(id) }
                         }
                         .dropDestination(for: TrackTransfer.self) { items, _ in
-                            // Smart playlists are filled by their rules.
-                            guard !playlist.isSmart else { return false }
-                            try? model.database.addTracks(items.flatMap(\.ids), toPlaylist: id)
-                            return true
+                            model.addTrackIDs(items.flatMap(\.ids), to: playlist)
                         }
                     }
                 }

@@ -31,7 +31,7 @@ final class Updates {
         controller?.checkForUpdates(nil)
     }
 
-    static let repository = URL(string: "https://github.com/irwingbraga/groovelight")!
+    static let repository = URL(string: "https://github.com/acts-seven/groovelight")!
 
     /// The licenses of the software Groovelight includes (THIRD_PARTY_NOTICES.md, bundled).
     static func showAcknowledgements() {

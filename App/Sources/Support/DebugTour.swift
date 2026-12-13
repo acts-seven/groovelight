@@ -15,6 +15,26 @@ enum DebugTour {
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
 
         Task {
+            // Exercise the playlist drop handler against an explicitly isolated fixture library.
+            if UserDefaults.standard.bool(forKey: "GLDebugPlaylistDrop"),
+               UserDefaults.standard.string(forKey: "GLDebugDataDir") != nil {
+                do {
+                    let tracks = try await model.database.writer.read { db in try LibraryDatabase.allTracks(db) }
+                    guard let trackID = tracks.first?.id else { throw CocoaError(.fileReadNoSuchFile) }
+                    let playlist = try model.database.createPlaylist(named: "Drop verification")
+                    let accepted = model.addTrackIDs([trackID], to: playlist)
+                    let stale = model.addTrackIDs([trackID, -1], to: playlist)
+                    let ids = try await model.database.writer.read { db in
+                        try LibraryDatabase.tracks(db, playlistId: playlist.id ?? -1).compactMap(\.id)
+                    }
+                    let passed = accepted && !stale && model.errorMessage != nil && ids == [trackID]
+                    try (passed ? "PASS" : "FAIL").write(to: output.appendingPathComponent("PLAYLIST-DROP"), atomically: true, encoding: .utf8)
+                } catch {
+                    NSLog("Playlist drop verification failed: %@", error.localizedDescription)
+                }
+                NSApp.terminate(nil)
+                return
+            }
             // `-GLDebugTourMetadata YES` only runs the online metadata test (needs the "Untagged" fixture folder).
             if UserDefaults.standard.bool(forKey: "GLDebugTourMetadata") {
                 await metadataTest(model: model, output: output)
@@ -902,7 +922,7 @@ enum DebugTour {
                 return
             }
             // `-GLDebugTourHold lastfm` shows Settings, Last.fm in a window and writes its frame to WINDOW (for screencapture -R).
-            // `-GLDebugTourHold playback` does the same for Settings, Playback, with crossfade, speed and a sleep timer on.
+            // `-GLDebugTourHold playback` does the same for Settings, Playback, with Auto Mix, speed and a sleep timer on.
             // `-GLDebugTourHold bitperfect [-GLDebugAlbum Name]` turns bit-perfect playback on, plays the album, and shows
             // Settings, Playback (WINDOW); everything goes back off at the end.
             if UserDefaults.standard.string(forKey: "GLDebugTourHold") == "bitperfect" {
@@ -943,7 +963,7 @@ enum DebugTour {
                 let window = NSWindow(contentRect: NSRect(x: 300, y: 200, width: 720, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
                 window.title = hold
                 if hold == "playback" {
-                    UserDefaults.standard.set(6.0, forKey: PlaybackPrefs.crossfade)
+                    model.setAutoMix(true)
                     UserDefaults.standard.set(VolumeNormalization.track.rawValue, forKey: PlaybackPrefs.normalization)
                     PlaybackPrefs.apply(to: model.player)
                     model.setRate(1.25)
@@ -977,7 +997,7 @@ enum DebugTour {
                 if hold == "backup-settings" { await snapshot("backup-settings", output) }
                 if hold == "playback" {
                     // Back to the defaults.
-                    UserDefaults.standard.set(0.0, forKey: PlaybackPrefs.crossfade)
+                    model.setAutoMix(false)
                     UserDefaults.standard.set(VolumeNormalization.off.rawValue, forKey: PlaybackPrefs.normalization)
                     PlaybackPrefs.apply(to: model.player)
                     model.setRate(1)
@@ -986,7 +1006,7 @@ enum DebugTour {
                 try? "done".write(to: output.appendingPathComponent("DONE"), atomically: true, encoding: .utf8)
                 return
             }
-            // `-GLDebugTourPlayback YES` tests crossfade, speed, the sleep timer and loudness measuring on the library.
+            // `-GLDebugTourPlayback YES` tests Auto Mix, speed, the sleep timer and loudness measuring on the library.
             if UserDefaults.standard.bool(forKey: "GLDebugTourPlayback") {
                 await playbackTest(model: model, output: output)
                 try? "done".write(to: output.appendingPathComponent("DONE"), atomically: true, encoding: .utf8)
@@ -1561,8 +1581,8 @@ enum DebugTour {
         let first = await tracks(shortAlbums[0]), second = await tracks(shortAlbums[1])
         let pair = [first[0], second[0]]
 
-        // Crossfade 2 s: the second song starts about 2 s before the first ends.
-        UserDefaults.standard.set(2.0, forKey: PlaybackPrefs.crossfade)
+        // Auto Mix chooses an overlap for this pair.
+        model.setAutoMix(true)
         PlaybackPrefs.apply(to: player)
         var starts: [String: Date] = [:]
         let begin = Date.now
@@ -1572,8 +1592,8 @@ enum DebugTour {
         for _ in 0..<200 where player.state != .stopped { try? await Task.sleep(for: .milliseconds(100)) }
         player.onItemStarted = previous
         let secondStart = starts[pair[1].title].map { $0.timeIntervalSince(begin) } ?? -1
-        lines.append("crossfade 2 s: first lasts \(String(format: "%.1f", pair[0].duration)) s, second started at \(String(format: "%.1f", secondStart)) s, state \(player.state)")
-        UserDefaults.standard.set(0.0, forKey: PlaybackPrefs.crossfade)
+        lines.append("Auto Mix: first lasts \(String(format: "%.1f", pair[0].duration)) s, second started at \(String(format: "%.1f", secondStart)) s, state \(player.state)")
+        model.setAutoMix(false)
         PlaybackPrefs.apply(to: player)
 
         // Speed from the menu: applied and saved.

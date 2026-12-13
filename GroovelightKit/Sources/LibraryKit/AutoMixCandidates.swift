@@ -12,12 +12,20 @@ public extension LibraryDatabase {
     /// one. The band is wider than the stretch limit on purpose: `AutoMixPicker` makes the exact call, this only keeps
     /// the library out of memory. Most recently added first, at most `limit` rows.
     func autoMixCandidates(currentBPM: Double, excluding ids: [Int64], limit: Int) throws -> [AutoMixCandidate] {
+        try writer.read { try Self.autoMixCandidates($0, currentBPM: currentBPM, excluding: ids, limit: limit) }
+    }
+
+    static func autoMixCandidates(_ db: Database, currentBPM: Double, excluding ids: [Int64], limit: Int) throws -> [AutoMixCandidate] {
         guard currentBPM > 0, limit > 0 else { return [] }
         // The exact tempo where there is one, the rounded one otherwise.
         let bpmColumn = "COALESCE(bpmExact, bpm)"
         var conditions = ["\(bpmColumn) IS NOT NULL", "\(bpmColumn) > 0"]
         var values: [(any DatabaseValueConvertible)?] = []
-        if !ids.isEmpty {
+        if ids.count > 512 {
+            // A whole-library queue exceeds SQLite's host-parameter limit on many builds.
+            conditions.append("id NOT IN (SELECT value FROM json_each(?))")
+            values.append(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
+        } else if !ids.isEmpty {
             conditions.append("id NOT IN (\(Array(repeating: "?", count: ids.count).joined(separator: ", ")))")
             for id in ids { values.append(id) }
         }
@@ -31,25 +39,23 @@ public extension LibraryDatabase {
         conditions.append("(\(bands.joined(separator: " OR ")))")
         values.append(limit)
         let statementArguments = StatementArguments(values)
-        return try writer.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT id, COALESCE(bpmExact, bpm) AS bpmValue, keyTonic, keyMinor, genre, year, loudness,
-                       COALESCE(NULLIF(TRIM(artist), ''), NULLIF(TRIM(albumArtist), ''), 'Unknown Artist') AS artist,
-                       playCount, lastPlayedAt
-                FROM track
-                WHERE \(conditions.joined(separator: " AND "))
-                ORDER BY dateAdded DESC, id DESC
-                LIMIT ?
-                """, arguments: statementArguments).map { row in
-                let tonic: Int? = row["keyTonic"]
-                let minor: Bool? = row["keyMinor"]
-                let bpm: Double = row["bpmValue"]
-                return AutoMixCandidate(id: row["id"], bpm: bpm,
-                                        key: tonic.map { MusicalKey(tonic: $0, isMinor: minor ?? false) },
-                                        genre: row["genre"], year: row["year"], loudness: row["loudness"],
-                                        artist: row["artist"], playCount: row["playCount"],
-                                        lastPlayedAt: row["lastPlayedAt"])
-            }
+        return try Row.fetchAll(db, sql: """
+            SELECT id, COALESCE(bpmExact, bpm) AS bpmValue, keyTonic, keyMinor, genre, year, loudness,
+                   COALESCE(NULLIF(TRIM(artist), ''), NULLIF(TRIM(albumArtist), ''), 'Unknown Artist') AS artist,
+                   playCount, lastPlayedAt
+            FROM track
+            WHERE \(conditions.joined(separator: " AND "))
+            ORDER BY dateAdded DESC, id DESC
+            LIMIT ?
+            """, arguments: statementArguments).map { row in
+            let tonic: Int? = row["keyTonic"]
+            let minor: Bool? = row["keyMinor"]
+            let bpm: Double = row["bpmValue"]
+            return AutoMixCandidate(id: row["id"], bpm: bpm,
+                                    key: tonic.map { MusicalKey(tonic: $0, isMinor: minor ?? false) },
+                                    genre: row["genre"], year: row["year"], loudness: row["loudness"],
+                                    artist: row["artist"], playCount: row["playCount"],
+                                    lastPlayedAt: row["lastPlayedAt"])
         }
     }
 }

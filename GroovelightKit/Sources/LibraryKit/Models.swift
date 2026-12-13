@@ -1,3 +1,4 @@
+import BeatKit
 import Foundation
 import GRDB
 
@@ -63,6 +64,13 @@ public struct Track: Codable, Hashable, Sendable, Identifiable, FetchableRecord,
     public var barsPerPhrase: Int? = nil
     /// Where the first kick is (seconds): the cue a song is started from.
     public var firstKickAt: Double? = nil
+    public var lastKickAt: Double? = nil
+    public var openingVerifications: [OpeningVerification]? = nil
+    public var gridStability: String? = nil
+    public var beatConfidence: Double? = nil
+    public var downbeatConfidence: Double? = nil
+    public var phraseStartBar: Int? = nil
+    public var gridLocked: Bool? = nil
     /// Detected key (tonic 0...11 with C = 0, and minor or major), nil when unknown.
     public var keyTonic: Int? = nil
     public var keyMinor: Bool? = nil

@@ -46,9 +46,9 @@ struct EditPlaylistSheet: View {
         .onAppear(perform: load)
         .task {
             let id = playlist.id ?? -1
-            let tracks = (try? await model.database.writer.read { try LibraryDatabase.tracks($0, playlistId: id) }) ?? []
-            var seen = Set<String>()
-            songHashes = tracks.compactMap(\.artworkHash).filter { seen.insert($0).inserted }.prefix(4).map { $0 }
+            songHashes = (try? await model.database.writer.read {
+                try LibraryDatabase.tracks($0, playlistId: id).playlistCoverHashes
+            }) ?? []
         }
     }
 

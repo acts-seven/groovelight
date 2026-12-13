@@ -84,6 +84,16 @@ public struct LibraryChanges: Sendable {
         full.insert(rootId)
     }
 
+    /// Put a failed scan back alongside changes received while it was running.
+    public mutating func requeue(_ scope: ScanScope, rootId: Int64) {
+        switch scope {
+        case .full: addFull(rootId: rootId)
+        case .folders(let paths, let artwork):
+            folders[rootId, default: []].formUnion(paths)
+            artworkFolders[rootId, default: []].formUnion(artwork)
+        }
+    }
+
     /// Hands out the waiting work, one scope per library folder, and starts over empty.
     public mutating func take() -> [(rootId: Int64, scope: ScanScope)] {
         var work: [(Int64, ScanScope)] = []

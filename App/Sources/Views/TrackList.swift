@@ -15,6 +15,7 @@ struct TrackList: View {
     var style: Style
     /// Show each row's format and resolution (used when an album mixes configurations).
     var showsQuality = false
+    var showsFavouriteDate = false
     /// Tighter rows for small surfaces (the Shelf's flipped cover).
     var isCompact = false
     /// Album the list belongs to (album page, flipped Shelf cover): its songs' menus skip "Go to Album".
@@ -64,7 +65,7 @@ struct TrackList: View {
     private func row(at index: Int) -> some View {
         let track = tracks[index]
         return TrackRow(track: track, index: index, style: style, isSelected: selection.contains(track.id ?? -1),
-                        showsQuality: showsQuality, isCompact: isCompact, rowHeight: rowHeight,
+                        showsQuality: showsQuality, showsFavouriteDate: showsFavouriteDate, isCompact: isCompact, rowHeight: rowHeight,
                         menuTracks: { selectedTracks(including: track) }, contextAlbumKey: albumKey) {
             model.play(tracks, startAt: index)
         }
@@ -118,6 +119,7 @@ struct TrackRow: View {
     var style: TrackList.Style
     var isSelected: Bool
     var showsQuality = false
+    var showsFavouriteDate = false
     var isCompact = false
     /// Fixed height from the list, so offscreen rows can be reserved without building them.
     var rowHeight: CGFloat = 0
@@ -150,7 +152,7 @@ struct TrackRow: View {
 
     var body: some View {
         let isCurrent = model.player.current?.id == track.id
-        let isPlaying = model.player.state == .playing
+        let isPlaying = isCurrent && model.player.state == .playing
         HStack(spacing: 12) {
             // Icons only; the click target is the full-height leading strip overlaid on the row (see below).
             if style == .album {
@@ -201,6 +203,10 @@ struct TrackRow: View {
                 AudioQualityButton(track: track, isMini: true, isCompactText: true)
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
+            }
+            if showsFavouriteDate, let date = track.dateFavourited {
+                FavouriteDateLabel(date: date)
+                    .font(.system(size: 11))
             }
             if track.isLoved {
                 Image(systemName: "heart.fill")
@@ -316,7 +322,7 @@ struct TrackContextMenu: View {
         Button("Play") { model.play(tracks) }
         Button("Play Next") { model.playNext(tracks) }
         Button("Mix Next" + model.shortcuts.hint(.mixNext)) { model.mixNext(tracks) }
-        Button("Start Auto Mix Queue") { model.startAutoMixQueue(from: tracks) }
+        Button("Start Auto Mix") { model.mix(tracks) }
         Button("Add to Up Next") { model.addToUpNext(tracks) }
         Divider()
         if tracks.count == 1, let track = tracks.first {
@@ -342,6 +348,7 @@ struct TrackContextMenu: View {
         if tracks.count == 1, let track = tracks.first {
             Button("Credits…") { model.creditsTrack = track }
             Button("Detect BPM & Key") { model.detectBPM(for: track) }
+                .disabled(track.gridLocked == true)
             Button("Edit Beat Grid…") { model.gridEditorTrack = track }
         }
         Button("Fix Metadata…") { model.metadata.review(tracks) }
@@ -350,7 +357,36 @@ struct TrackContextMenu: View {
     }
 }
 
+/// Missing dates stay at the end even when switching from newest to oldest.
+struct FavouriteDateComparator: SortComparator {
+    var order: SortOrder = .reverse
+
+    func compare(_ lhs: Date?, _ rhs: Date?) -> ComparisonResult {
+        switch (lhs, rhs) {
+        case let (left?, right?): order == .reverse ? right.compare(left) : left.compare(right)
+        case (nil, nil): .orderedSame
+        case (nil, _): .orderedDescending
+        case (_, nil): .orderedAscending
+        }
+    }
+}
+
+struct FavouriteDateLabel: View {
+    let date: Date
+
+    var body: some View {
+        Text(date, format: .dateTime.day().month(.abbreviated).year())
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .help(date.formatted(date: .long, time: .shortened))
+            .accessibilityLabel("Favourited \(date.formatted(date: .long, time: .shortened))")
+    }
+}
+
 extension Track {
+    var dateFavourited: Date? { isLoved ? lovedAt : nil }
+
     /// Name of the song's page under Artists (album artist first, as the Artists list groups them). Nil for
     /// compilations, which are not listed under an artist.
     var artistPageName: String? {
@@ -370,11 +406,16 @@ extension Set {
 /// "Play Next" and "Add to Up Next" for an album or playlist menu.
 struct QueueMenuItems: View {
     var source: AppModel.SongSource
+    var orderedTracks: [Track]? = nil
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { model.enqueue(source, next: true) }
-        Button("Add to Up Next", systemImage: "text.line.last.and.arrowtriangle.forward") { model.enqueue(source, next: false) }
+        Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
+            if let orderedTracks { model.playNext(orderedTracks) } else { model.enqueue(source, next: true) }
+        }
+        Button("Add to Up Next", systemImage: "text.line.last.and.arrowtriangle.forward") {
+            if let orderedTracks { model.addToUpNext(orderedTracks) } else { model.enqueue(source, next: false) }
+        }
         SendToMenu(source: source.sendSource)
     }
 }

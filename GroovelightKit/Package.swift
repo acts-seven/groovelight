@@ -5,6 +5,7 @@ let package = Package(
     name: "GroovelightKit",
     platforms: [.macOS(.v15), .iOS(.v26)],
     products: [
+        .executable(name: "nu-grid-pilot", targets: ["GridPilot"]),
         .library(name: "BeatKit", targets: ["BeatKit"]),
         .library(name: "PlayerCore", targets: ["PlayerCore"]),
         .library(name: "LibraryKit", targets: ["LibraryKit"]),
@@ -24,6 +25,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "BeatKit"),
+        .executableTarget(name: "GridPilot", dependencies: ["LibraryKit"]),
         .target(
             name: "PlayerCore",
             dependencies: ["BeatKit", .product(name: "SFBAudioEngine", package: "SFBAudioEngine")]

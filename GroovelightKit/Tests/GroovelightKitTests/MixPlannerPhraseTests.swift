@@ -132,6 +132,21 @@ struct MixPlannerPhraseTests {
         #expect(MixPlanner.planPhrase(outgoing: outgoing, incoming: outgoing, at: 0, duration: 200, phraseBars: 16) != nil)
     }
 
+    @Test func firstFrameIsAnInclusiveCueForEveryPlanner() {
+        let grid = BeatGrid(bpm: 120, firstBeat: 0)
+        #expect(MixPlanner.plan(outgoing: grid, incoming: grid, at: 1, crossfade: 8).incomingStart == 0)
+        #expect(MixPlanner.planFinalPhrase(outgoing: grid, incoming: grid, at: 0,
+                                           duration: 150, crossfade: 16).incomingStart == 0)
+    }
+
+    @Test func selectedOutroRespectsDetectedPhraseOffset() throws {
+        let grid = BeatGrid(bpm: 120, firstBeat: 0, barsPerPhrase: 8, phraseStartBar: 2)
+        let plan = try #require(MixPlanner.planPhrase(outgoing: grid, incoming: grid,
+                                                      at: 0, duration: 142, phraseBars: 16))
+        #expect(plan.crossfadeStart == 100)
+        #expect(plan.incomingStart == 4)
+    }
+
     // MARK: - nextPhraseStart
 
     @Test func nextPhraseStartPrefersThePhraseBoundary() throws {

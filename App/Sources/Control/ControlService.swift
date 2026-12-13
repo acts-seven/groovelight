@@ -5,8 +5,8 @@ import LibraryKit
 import MetadataKit
 import PlayerCore
 
-/// Does what the command line tool asks (see ControlKit): library questions and playback are answered at once;
-/// imports, fixes and file operations run as jobs the tool polls for progress. Everything goes through the same code
+/// Handles ControlKit commands. Searches, imports, fixes and file operations run as jobs the tool
+/// polls for progress. Everything goes through the same code
 /// as the windows, so the library, undo and the windows stay in step.
 @MainActor
 final class ControlService {
@@ -75,7 +75,8 @@ final class ControlService {
         do {
             switch request {
             case .status: return try status()
-            case .search(let query, let limit): return try search(query, limit: limit)
+            case .search(let query, let limit):
+                return startJob(readOnly: true) { _ in try await self.search(query, limit: limit) }
             case .importFiles(let options): return startJob { try await self.importFiles(options, job: $0) }
             case .fixMetadata(let options): return startJob { try await self.fixMetadata(options, job: $0) }
             case .organize(let options): return startJob { try await self.organize(options, job: $0) }
@@ -143,7 +144,8 @@ final class ControlService {
         let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
                                           targetDescriptor: target, returnID: AEReturnID(kAutoGenerateReturnID),
                                           transactionID: AETransactionID(kAnyTransactionID))
-        try? event.sendEvent(options: [.noReply], timeout: 1)
+        do { try event.sendEvent(options: [.noReply], timeout: 1) }
+        catch { NSLog("nu-music: could not reopen the library window: %@", error.localizedDescription) }
     }
 
     // MARK: - Jobs
@@ -151,13 +153,16 @@ final class ControlService {
     @MainActor
     final class Job {
         let id: String
+        let readOnly: Bool
         var messages: [String] = []
         var progress: JobProgress?
         var result: ControlReply?
+        var finishedAt: Date?
         var task: Task<Void, Never>?
 
-        init(id: String) {
+        init(id: String, readOnly: Bool) {
             self.id = id
+            self.readOnly = readOnly
         }
 
         func report(_ label: String, _ done: Int = 0, _ total: Int = 0) {
@@ -165,17 +170,19 @@ final class ControlService {
         }
     }
 
-    /// One job at a time: they move files and write tags.
-    private func startJob(_ work: @escaping @MainActor (Job) async throws -> ControlReply) -> ControlReply {
-        if let busy = jobs.values.first(where: { $0.result == nil }) {
+    /// File moves and tag writes remain exclusive. A search can read a database snapshot concurrently.
+    private func startJob(readOnly: Bool = false, _ work: @escaping @MainActor (Job) async throws -> ControlReply) -> ControlReply {
+        if !readOnly, let busy = jobs.values.first(where: { !$0.readOnly && $0.result == nil }) {
             return .failure("Groovelight is busy with another command (job \(busy.id)). Try again when it is done.")
         }
-        // Results nobody came back for.
-        jobs = jobs.filter { $0.value.result == nil }
-        let job = Job(id: String(nextJob))
+        // Concurrent clients may still be about to poll a completed request.
+        let cutoff = Date.now.addingTimeInterval(-60)
+        jobs = jobs.filter { ($0.value.finishedAt ?? .distantFuture) >= cutoff }
+        let job = Job(id: String(nextJob), readOnly: readOnly)
         nextJob += 1
         jobs[job.id] = job
         job.task = Task {
+            defer { job.finishedAt = .now }
             do {
                 job.result = try await work(job)
             } catch {
@@ -218,9 +225,9 @@ final class ControlService {
         return ControlReply(summary: lines.joined(separator: "\n"), data: try JSONValue(encoding: status))
     }
 
-    private func search(_ query: String, limit: Int) throws -> ControlReply {
+    private func search(_ query: String, limit: Int) async throws -> ControlReply {
         let limit = min(max(limit, 1), 200)
-        let results = try model.database.writer.read { try LibraryDatabase.search($0, query: query, limit: limit) }
+        let results = try await model.database.writer.read { try LibraryDatabase.search($0, query: query, limit: limit) }
         let found = SearchResult(artists: results.artists.prefix(limit).map(\.name), albums: results.albums.prefix(limit).map(AlbumResult.init),
                                  songs: results.songs.prefix(limit).map(SongResult.init))
         var lines: [String] = []
@@ -537,17 +544,28 @@ final class ControlService {
 
     private func play(_ options: PlayOptions) throws -> ControlReply {
         let database = model.database
+        func reply(_ what: String, loading: Bool = false) -> ControlReply {
+            let label = what + (options.shuffle ? ", shuffled" : "")
+            if !loading, model.player.state == .playing {
+                return ControlReply(summary: "Playing \(label).", data: .object(["playing": .string(what)]))
+            }
+            if !loading, let error = model.player.lastError {
+                return .failure(error)
+            }
+            // A playlist load or a pending hardware rate change can still fail.
+            return ControlReply(summary: "Requested playback of \(label).", data: .object(["requested": .string(what)]))
+        }
         let what: String
         if let ids = options.songIds, !ids.isEmpty {
             let songs = try songs(withIds: ids)
             model.play(songs, shuffle: options.shuffle)
             what = songs.count == 1 ? "\(songs[0].title) by \(songs[0].artist ?? "Unknown Artist")" : "\(songs.count) songs, from \(songs[0].title)"
-            return ControlReply(summary: "Playing \(what)\(options.shuffle ? ", shuffled" : "").", data: try? JSONValue(encoding: ["playing": what]))
+            return reply(what)
         }
         // A song (or a search) comes first: an artist or album given with it only narrows it down ("Living Inside
         // Myself" by Gino Vannelli is that song, not every song of his).
         if let query = options.song ?? options.query {
-            var songs = try database.writer.read { try LibraryDatabase.search($0, query: query, limit: 300).songs }
+            var songs = try database.writer.read { try LibraryDatabase.searchSongs($0, query: query, limit: 300) }
             if let artist = options.artist {
                 songs = songs.filter { Self.matches($0.artist ?? "", artist, exact: false) || Self.matches($0.albumArtist ?? "", artist, exact: false) }
             }
@@ -566,7 +584,7 @@ final class ControlService {
         } else if let name = options.album {
             let album = try Self.pickAlbum(try database.writer.read { try LibraryDatabase.albums($0) }, named: name, artist: options.artist)
             model.playAlbum(album, shuffle: options.shuffle)
-            what = "\(album.title) by \(album.artist)"
+            return reply("\(album.title) by \(album.artist)", loading: true)
         } else if let name = options.artist {
             let artist = try Self.pick(try database.writer.read { try LibraryDatabase.artists($0) }, named: name, what: "artist", key: \.name, describe: \.name)
             let tracks = try database.writer.read { try LibraryDatabase.tracks($0, artist: artist.name) }
@@ -584,12 +602,12 @@ final class ControlService {
             let playlist = try Self.pick(try database.writer.read { try LibraryDatabase.playlists($0) }, named: name, what: "playlist", key: \.name, describe: \.name)
             guard let id = playlist.id else { throw ControlError("That playlist cannot be played.") }
             model.playPlaylist(id, shuffle: options.shuffle)
-            what = "the playlist \(playlist.name)"
+            return reply("the playlist \(playlist.name)", loading: true)
         } else {
             model.player.resume()
             return nowPlaying()
         }
-        return ControlReply(summary: "Playing \(what)\(options.shuffle ? ", shuffled" : "").", data: try? JSONValue(encoding: ["playing": what]))
+        return reply(what)
     }
 
     // MARK: - Playlists

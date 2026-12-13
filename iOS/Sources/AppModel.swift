@@ -281,7 +281,7 @@ final class AppModel {
                 remote.stopFollowing()
                 target = .thisDevice
             }
-            player.play(tracks, startAt: start, shuffle: shuffle, position: wanted != nil ? position : 0)
+            player.play(tracks, startAt: start, shuffle: shuffle, position: wanted != nil && position > 0 ? position : nil)
         case .pause: controller.pause()
         case .resume: if controller.state != .playing { player.togglePlayPause() }
         case .next: player.next()

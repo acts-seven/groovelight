@@ -2,7 +2,7 @@ import Foundation
 
 /// Which beat of the bar is the musical 1, and where phrases start.
 ///
-/// A tempo comb finds a beat; it does not know which beat begins the bar. Like rekordbox, this looks for
+/// A tempo comb finds a beat; it does not know which beat begins the bar. This detector looks for
 /// places where the music changes: 12 log-spaced spectral bands at every beat and half-beat, novelty at
 /// 1/2/4/8 bars, and only the local peaks of that novelty. The eight positions in a bar are scored by the
 /// peaks landing on them; a winner on a half-beat means the grid was on the off-beat.
@@ -20,7 +20,7 @@ public enum DownbeatDetector {
     /// Adjusts the grid from samples, using at most seconds of audio. Returns nil on silence / too little
     /// music; a weak or ambiguous result keeps the original grid.
     public static func adjust(samples: [Float], sampleRate: Double, grid: BeatGrid,
-                              seconds: Double = 60) -> DownbeatResult? {
+                              seconds: Double = 60, preserveBeatPhase: Bool = false) -> DownbeatResult? {
         guard grid.bpm > 0, grid.secondsPerBeat.isFinite else { return nil }
         let decimation = max(1, Int(sampleRate / 11_025))
         let rate = sampleRate / Double(decimation)
@@ -65,16 +65,15 @@ public enum DownbeatDetector {
         let half = grid.secondsPerBeat / 2
         var base = grid.firstBeat.truncatingRemainder(dividingBy: grid.secondsPerBeat)
         if base < 0 { base += grid.secondsPerBeat }
-        let startFrame = Int(base * framesPerSecond)
-        let halfFrames = max(1, Int((half * framesPerSecond).rounded()))
-        let count = (frameCount - startFrame) / halfFrames
-        // Eight bars (64 half-beats) is the longest novelty scale; require room for several of them.
-        guard count >= 128 else { return DownbeatResult(grid: grid, confidence: 1, phraseStarts: []) }
+        // Convert each musical boundary to an absolute frame. Rounding a hop once and
+        // multiplying it accumulates more than a beat of phase error inside one excerpt.
+        let count = max(0, Int((Double(frameCount) / framesPerSecond - base) / half))
+        guard count >= 32 else { return DownbeatResult(grid: grid, confidence: 1, phraseStarts: []) }
 
         var positionProfiles = [[Double]](repeating: [Double](repeating: 0, count: bands), count: count)
         for j in 0..<count {
-            let from = startFrame + j * halfFrames
-            let to = min(frameCount, from + halfFrames)
+            let from = max(0, Int(((base + Double(j) * half) * framesPerSecond).rounded()))
+            let to = min(frameCount, Int(((base + Double(j + 1) * half) * framesPerSecond).rounded()))
             guard to > from else { continue }
             for b in 0..<bands {
                 var sum = 0.0
@@ -88,6 +87,7 @@ public enum DownbeatDetector {
         var fourBar = [Double](repeating: 0, count: count)
         for scale in [1, 2, 4, 8] {
             let span = scale * 8 // bars of 4 beats = 8 half-beats each
+            guard count > 2 * span + 2 else { continue }
             var distances = [Double](repeating: 0, count: count)
             for j in span..<(count - span) {
                 var sum = 0.0
@@ -139,13 +139,14 @@ public enum DownbeatDetector {
                 for i in 0..<8 { buckets[i] += 1.5 * means[i] / loudest }
             }
         }
-        guard let winner = buckets.indices.max(by: { buckets[$0] < buckets[$1] }), buckets[winner] > 0 else {
+        let eligible = buckets.indices.filter { !preserveBeatPhase || $0.isMultiple(of: 2) }
+        guard let winner = eligible.max(by: { buckets[$0] < buckets[$1] }), buckets[winner] > 0 else {
             return DownbeatResult(grid: grid, confidence: 1, phraseStarts: [])
         }
-        let sorted = buckets.sorted()
+        let sorted = eligible.map { buckets[$0] }.sorted()
         let runnerUp = sorted[sorted.count - 2]
         let confidence = buckets[winner] / max(runnerUp, 1e-6)
-        guard confidence >= 1.25 else {
+        guard confidence >= (preserveBeatPhase ? 1.08 : 1.25) else {
             return DownbeatResult(grid: grid, confidence: confidence, phraseStarts: [])
         }
 

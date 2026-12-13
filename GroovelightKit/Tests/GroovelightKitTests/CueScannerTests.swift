@@ -57,6 +57,38 @@ struct CueScannerTests {
         #expect(Set(tracks.map(\.albumKey)).count == 1)
     }
 
+    @Test func changedCueBoundsInvalidateTheMeasuredRegion() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = try makeImage(in: directory)
+        let cue = image.deletingLastPathComponent().appendingPathComponent("Single File Album.cue")
+        try Self.sheet.write(to: cue, atomically: true, encoding: .utf8)
+        let (database, scanner, root) = try await scan(directory)
+        _ = try await scanner.scan(root: root)
+        let foundID = try await database.writer.read { db in
+            try Int64.fetchOne(db, sql: "SELECT id FROM track WHERE path LIKE '%#02'")
+        }
+        let id = try #require(foundID)
+        try await database.writer.write { db in
+            try db.execute(sql: """
+                UPDATE track SET beatPhase = 0.10, bpmExact = 123.4, firstKickAt = 0.12,
+                    gridStability = 'stable', tempoAnalysisVersion = 3, tempoCheckedAt = CURRENT_TIMESTAMP,
+                    phraseCheckedAt = CURRENT_TIMESTAMP WHERE id = ?
+                """, arguments: [id])
+        }
+        try Self.sheet.replacingOccurrences(of: "INDEX 01 00:00:30", with: "INDEX 01 00:00:35")
+            .write(to: cue, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(10)], ofItemAtPath: cue.path)
+        _ = try await scanner.scan(root: root)
+        try await database.writer.read { db in
+            let found = try Track.fetchOne(db, key: id)
+            let track = try #require(found)
+            #expect(track.firstKickAt == nil && track.beatPhase == nil && track.bpmExact == nil)
+            #expect(try LibraryDatabase.trackIdsNeedingTempo(db, among: [id]) == [id])
+            #expect(try Bool.fetchOne(db, sql: "SELECT tempoCheckedAt IS NULL AND phraseCheckedAt IS NULL FROM track WHERE id = ?", arguments: [id]) == true)
+        }
+    }
+
     @Test func externalSheetSplitsTheImage() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("groovelight-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

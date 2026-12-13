@@ -7,7 +7,8 @@ struct QueueView: View {
 
     var body: some View {
         let queue = model.player.queue
-        let currentIndex = queue.currentIndex ?? -1
+        // ArraySlice keeps absolute queue indices. Avoid copying past and upcoming items into row tuples.
+        let upcoming = queue.upcoming
         // Headings are plain rows, not section headers: macOS pins section headers to the top of a scrolling list, and in
         // the inspector the pinned "Now Playing" sat in the toolbar area with a gap above its song.
         List {
@@ -20,20 +21,19 @@ struct QueueView: View {
                     .buttonStyle(.borderless)
                     .font(.caption)
             }
-            ForEach(Array(queue.items.enumerated()).filter { $0.offset > currentIndex }, id: \.offset) { offset, item in
-                QueueRow(item: item, isCurrent: false) { model.player.jump(toQueueIndex: offset) }
+            ForEach(upcoming.indices, id: \.self) { offset in
+                QueueRow(item: upcoming[offset], isCurrent: false) { model.playQueueIndex(offset) }
                     .contentShape(.rect)
-                    .onTapGesture(count: 2) { model.player.jump(toQueueIndex: offset) }
+                    .onTapGesture(count: 2) { model.playQueueIndex(offset) }
                     .contextMenu {
-                        Button("Play") { model.player.jump(toQueueIndex: offset) }
-                        Button("Mix into This Now") { model.mixIntoQueueIndex(offset) }
+                        Button("Play Now") { model.playQueueIndex(offset) }
                         Button("Move to Top") { model.moveQueueIndexToTop(offset) }
                         Divider()
                         Button("Remove from Up Next") { model.player.removeFromQueue(at: offset) }
                     }
             }
             .onMove { source, destination in
-                let shift = currentIndex + 1
+                let shift = upcoming.startIndex
                 model.player.moveInQueue(fromOffsets: IndexSet(source.map { $0 + shift }), toOffset: destination + shift)
             }
         }
@@ -72,14 +72,14 @@ extension QueueHeading where Trailing == EmptyView {
 struct QueueRow: View {
     var item: PlayableItem
     var isCurrent: Bool
-    /// Clicking the cover: jump to this song, or play / pause the current one.
+    /// Clicking the cover plays this song or toggles playback of the current one.
     var onPlay: () -> Void
     @Environment(AppModel.self) private var model
     @State private var isHovering = false
     @State private var isHoveringCover = false
 
     var body: some View {
-        let isPlaying = model.player.state == .playing
+        let isPlaying = isCurrent && model.player.state == .playing
         // The cover has its own hover tracking; while the pointer is on it the row's reports false.
         let isRowHovered = isHovering || isHoveringCover
         HStack(spacing: 10) {

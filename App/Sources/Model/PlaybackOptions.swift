@@ -5,14 +5,7 @@ import PlayerCore
 
 /// Playback preferences (Settings, Playback and the Controls menu), saved under "player." so backups include them.
 enum PlaybackPrefs {
-    static let crossfade = "player.crossfade"
-    static let crossfadeSkipsAlbum = "player.crossfadeSkipsAlbum"
-    static let beatmatch = "player.beatmatch"
-    static let bassSwap = "player.bassSwap"
     static let autoMix = "player.autoMix"
-    static let mixLength = "player.mixLength"
-    /// Bars in one mix phrase (8, 16 or 32): the overlap of a beat-matched mix.
-    static let mixPhraseBars = "player.mixPhraseBars"
     static let tempoAnalysis = "player.tempoAnalysis"
     /// Start songs on their first kick.
     static let cueAtFirstKick = "player.cueAtFirstKick"
@@ -25,7 +18,7 @@ enum PlaybackPrefs {
     static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     static func register() {
-        UserDefaults.standard.register(defaults: [crossfade: 0.0, crossfadeSkipsAlbum: true, beatmatch: false, bassSwap: true, autoMix: false, mixLength: 30.0, mixPhraseBars: 16, tempoAnalysis: true, cueAtFirstKick: true,
+        UserDefaults.standard.register(defaults: [autoMix: false, tempoAnalysis: true, cueAtFirstKick: true,
                                                   normalization: VolumeNormalization.off.rawValue, rate: 1.0,
                                                   bitPerfect: false, exclusive: false, readAhead: false])
     }
@@ -33,25 +26,15 @@ enum PlaybackPrefs {
     /// Puts the saved preferences on the player.
     @MainActor static func apply(to player: PlaybackController) {
         let defaults = UserDefaults.standard
-        player.crossfadeDuration = defaults.double(forKey: crossfade)
-        player.crossfadeSkipsSameAlbum = defaults.bool(forKey: crossfadeSkipsAlbum)
-        if defaults.bool(forKey: autoMix) {
-            // One switch turns the player into a beatmatched auto-mix deck with long overlaps.
-            player.crossfadeDuration = max(4, defaults.double(forKey: mixLength))
-            player.beatmatchEnabled = true
-            player.bassSwapEnabled = true
-        } else {
-            player.crossfadeDuration = defaults.double(forKey: crossfade)
-            player.beatmatchEnabled = defaults.bool(forKey: beatmatch)
-            player.bassSwapEnabled = defaults.bool(forKey: bassSwap)
-        }
-        let bars = defaults.integer(forKey: mixPhraseBars)
-        player.mixPhraseBars = [8, 16, 32].contains(bars) ? bars : 16
+        // Ignore old fade, phrase and filter settings. Normal playback always uses gapless handoff.
+        let wantsBitPerfect = defaults.bool(forKey: bitPerfect)
+        if wantsBitPerfect { player.isAutomixing = false }
+        player.bitPerfect = wantsBitPerfect
+        player.isAutomixing = !wantsBitPerfect && defaults.bool(forKey: autoMix)
         player.cueAtFirstKick = defaults.bool(forKey: cueAtFirstKick)
         player.normalization = VolumeNormalization(rawValue: defaults.string(forKey: normalization) ?? "") ?? .off
         player.rate = Float(defaults.double(forKey: rate))
         player.exclusiveAccess = defaults.bool(forKey: exclusive)
-        player.bitPerfect = defaults.bool(forKey: bitPerfect)
         ReadAhead.shared.isEnabled = defaults.bool(forKey: readAhead)
     }
 

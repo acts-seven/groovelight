@@ -32,6 +32,17 @@ struct LibrarySyncTests {
         #expect(changes.take().isEmpty)
     }
 
+    @Test func retryRetainsFailedArtworkAndMergesNewEventsForTheSameRoot() {
+        var pending = changes()
+        pending.addFolder("/Music/Album/New")
+        pending.requeue(.folders(["/Music/Album"], artworkFolders: ["/Music/Album/Covers"]), rootId: 1)
+        pending.addFull(rootId: 2)
+        let work = pending.take()
+        #expect(work.count == 2)
+        #expect(work[0].scope == .folders(["/Music/Album"], artworkFolders: ["/Music/Album/Covers"]))
+        #expect(work[1].scope == .full)
+    }
+
     @Test func lostEventsAndRootChangesNeedFullScans() {
         var changes = changes()
         changes.add([FolderEvent(path: "/Music/A/x.flac", flags: [.isFile], id: 1),
@@ -102,6 +113,13 @@ struct LibrarySyncTests {
             try Track.filter(sql: "path LIKE ?", arguments: [albumTwo.path + "/%"]).fetchAll(db)
         }
         #expect(before.allSatisfy { $0.artworkHash == nil })
+        let gridID = try #require(before.first?.id)
+        try await database.writer.write { db in
+            try db.execute(sql: """
+                UPDATE track SET bpm = 123, bpmExact = 123.456, beatPhase = 0.077, firstKickAt = 1.234,
+                tempoCheckedAt = CURRENT_TIMESTAMP, gridLocked = 1 WHERE id = ?
+                """, arguments: [gridID])
+        }
         try ScannerIntegrationTests.pngData().write(to: albumTwo.appendingPathComponent("cover.png"))
         let cover = try await scanner.scan(root: root, scope: .folders([albumTwo.path], artworkFolders: [albumTwo.path]))
         #expect(cover.updated == 1)
@@ -109,6 +127,8 @@ struct LibrarySyncTests {
             try Track.filter(sql: "path LIKE ?", arguments: [albumTwo.path + "/%"]).fetchAll(db)
         }
         #expect(after.allSatisfy { $0.artworkHash != nil })
+        #expect(after.first?.bpmExact == 123.456 && after.first?.beatPhase == 0.077)
+        #expect(after.first?.gridLocked == true && after.first?.firstKickAt == 1.234)
         #expect(after.map(\.id) == before.map(\.id))
 
         // Renaming a folder: both its old and new paths are in the scope, and its songs keep their ids.

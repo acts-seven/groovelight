@@ -1,4 +1,5 @@
 import BeatKit
+import struct GRDB.ValueObservation
 import LibraryKit
 import MetadataKit
 import PlayerCore
@@ -341,12 +342,6 @@ private struct ArtistAlbumSection: View {
     }
 }
 
-/// Token for SongsView's deferred updates: when several lists arrive before the table updates run, only the
-/// newest one is applied, so a queued refill can never overwrite a newer list. Only touched on the main thread.
-private final class SongsUpdateToken: @unchecked Sendable {
-    var generation = 0
-}
-
 struct SongsView: View {
     @Environment(AppModel.self) private var model
     @State private var tracks: [Track] = []
@@ -354,9 +349,6 @@ struct SongsView: View {
     @State private var sortOrder = [KeyPathComparator(\Track.title, comparator: .localizedStandard)]
     /// The order `tracks` is in, to tell a new sort from a library change.
     @State private var shownOrder: [KeyPathComparator<Track>]?
-    /// When the table last took a new list, for coalescing the background analysis's writes.
-    @State private var lastShown = Date.distantPast
-    @State private var updateToken = SongsUpdateToken()
 
     var body: some View {
         Table(tracks, selection: $selection, sortOrder: $sortOrder) {
@@ -387,6 +379,12 @@ struct SongsView: View {
                 Text(track.displayAlbum).foregroundStyle(.secondary).lineLimit(1).frame(height: 16)
             }
             .width(min: 100, ideal: 180)
+            TableColumn("Date Favourited", value: \.dateFavourited, comparator: FavouriteDateComparator()) { track in
+                if let date = track.dateFavourited {
+                    FavouriteDateLabel(date: date).frame(height: 16)
+                }
+            }
+            .width(min: 120, ideal: 130)
             TableColumn("Genre") { track in
                 // Genre is information people scan for; tertiary was too faint on both appearances.
                 Text(track.genre ?? "").foregroundStyle(.secondary).lineLimit(1).frame(height: 16)
@@ -436,11 +434,7 @@ struct SongsView: View {
         }
         .navigationTitle("Songs")
         .navigationSubtitle("\(tracks.count) songs")
-        // Fetched and sorted on the database's thread (and again there when a column header changes the order):
-        // sorting tens of thousands of titles with localized comparison would freeze the window.
-        .observing(model.database, id: sortOrder, { [sortOrder] db in try LibraryDatabase.allTracks(db).sorted(using: sortOrder) }) { value in
-            show(value)
-        }
+        .task(id: sortOrder) { [sortOrder] in await observeSongs(order: sortOrder) }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: DebugHitTargets.sortSongs)) { note in
             let order: [KeyPathComparator<Track>] = switch note.object as? String {
@@ -448,6 +442,8 @@ struct SongsView: View {
             case "album": [KeyPathComparator(\Track.displayAlbum, comparator: .localizedStandard)]
             case "time": [KeyPathComparator(\Track.duration)]
             case "plays": [KeyPathComparator(\Track.playCount, order: .reverse)]
+            case "favourited": [KeyPathComparator(\Track.dateFavourited, comparator: FavouriteDateComparator())]
+            case "favourited-asc": [KeyPathComparator(\Track.dateFavourited, comparator: FavouriteDateComparator(order: .forward))]
             case "quality": [KeyPathComparator(\Track.qualityRank)]
             case "title-desc": [KeyPathComparator(\Track.title, comparator: .localizedStandard, order: .reverse)]
             default: [KeyPathComparator(\Track.title, comparator: .localizedStandard)]
@@ -465,41 +461,60 @@ struct SongsView: View {
         return tracks.filter { selection.contains($0.id) }
     }
 
-    /// Shows a fetched list. The rows are never assigned inside a table delegate callback: the observation can
-    /// deliver while the table lays out its rows, and AppKit warns about the reentrant operation, so the change
-    /// lands on the next run loop turn. A new sort empties the table first and fills it on the turn after: handed
-    /// the reordered list directly, the table moves every row on its own, which takes AppKit seconds for a thousand
-    /// songs (each moved row's view leaves and rejoins the window). Library changes in the same order update the
-    /// rows in place.
-    private func show(_ value: [Track]) {
+    /// Coalesce writes before fetching and sorting the library. An initial notification loads the table
+    /// immediately, including on a new sort. Writes during the read or cooldown leave one pending refresh.
+    private func observeSongs(order: [KeyPathComparator<Track>]) async {
+        let writer = model.database.writer
+        var failures = 0
+        while !Task.isCancelled && sortOrder == order {
+            let changes = ValueObservation.tracking(region: Track.all()) { _ in () }
+                .values(in: writer, bufferingPolicy: .bufferingNewest(1))
+            do {
+                for try await _ in changes {
+                    try Task.checkCancellation()
+                    let nextRead = ContinuousClock.now.advanced(by: .seconds(3))
+                    let value = try await writer.read { db in
+                        try LibraryDatabase.allTracks(db).sorted(using: order)
+                    }
+                    await Task.yield()
+                    guard !Task.isCancelled, sortOrder == order else { return }
+                    failures = 0
+                    await show(value, order: order)
+                    // A steady stream of analysis writes cannot reset this deadline and starve the table.
+                    try await Task.sleep(until: nextRead, clock: .continuous)
+                }
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                failures += 1
+                NSLog("nu-music: unable to refresh Songs: %@", error.localizedDescription)
+                guard failures < 3 else {
+                    model.errorMessage = error.localizedDescription
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(300 * failures)) }
+                catch { return }
+            }
+        }
+    }
+
+    /// Refill on a new sort across two turns. Otherwise AppKit moves every individual row.
+    private func show(_ value: [Track], order: [KeyPathComparator<Track>]) async {
         #if DEBUG
         DebugHitTargets.songsUpdates += 1
         #endif
-        updateToken.generation += 1
-        let generation = updateToken.generation
-        let isNewOrder = shownOrder != nil && shownOrder != sortOrder
-        let order = sortOrder
-        let kept = selection
-        // The background analysis rewrites a song every second, and each write delivers a new
-        // 77k-row list. Applying them all would diff the whole table continuously: keep the
-        // newest and apply it at most every few seconds (a sort or an edit still lands).
-        let wait = max(0, 3 - Date.now.timeIntervalSince(lastShown))
-        Task { @MainActor in
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-            // A newer list arrived meanwhile: it supersedes this one and any refill it queued.
-            guard generation == updateToken.generation else { return }
-            lastShown = .now
-            shownOrder = order
-            guard isNewOrder, !tracks.isEmpty else {
-                tracks = value
-                return
-            }
-            tracks = []
-            await Task.yield()
-            guard generation == updateToken.generation else { return }
+        let isNewOrder = shownOrder != nil && shownOrder != order
+        shownOrder = order
+        guard isNewOrder, !tracks.isEmpty else {
             tracks = value
-            selection = kept
+            return
         }
+        let kept = selection
+        tracks = []
+        await Task.yield()
+        guard !Task.isCancelled, sortOrder == order else { return }
+        tracks = value
+        selection = kept
     }
 }
 

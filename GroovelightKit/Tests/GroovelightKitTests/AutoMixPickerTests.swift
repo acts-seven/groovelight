@@ -266,6 +266,15 @@ struct AutoMixPickerTests {
         #expect(something.lastPlayedAt == nil)
     }
 
+    @Test func wholeLibraryExclusionsKeepOrderAndLimit() throws {
+        let (database, _) = try Self.tempoLibrary()
+        let all = try database.autoMixCandidates(currentBPM: 120, excluding: [], limit: 100)
+        let first = try #require(all.first)
+        let ids = Array(Int64(10_000)..<Int64(87_000)) + [first.id, first.id]
+        let filtered = try database.autoMixCandidates(currentBPM: 120, excluding: ids, limit: 2)
+        #expect(filtered.map(\.id) == all.dropFirst().prefix(2).map(\.id))
+    }
+
     @Test func librarySkipsExcludedSongsAndRespectsTheLimit() throws {
         let (database, ids) = try Self.tempoLibrary()
         let all = try database.autoMixCandidates(currentBPM: 120, excluding: [], limit: 100)

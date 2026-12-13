@@ -4,6 +4,27 @@ import LibraryKit
 import Testing
 @testable import BeatKit
 
+struct FourierTransformTests {
+    @Test func pairedButterfliesAgreeWithComplexDFT() {
+        for size in [2, 4, 8, 16, 64, 256, 1_024, 2_048] {
+            let inputR = (0..<size).map { sin(Double($0) * 0.125) }
+            let inputI = (0..<size).map { cos(Double($0) * 0.37) }
+            var real = inputR, imag = inputI
+            FFT.transform(real: &real, imag: &imag)
+            for bin in Set([0, 1, size / 4, size / 2, size - 1]) {
+                var r = 0.0, i = 0.0
+                for t in 0..<size {
+                    let angle = -2 * Double.pi * Double(bin * t) / Double(size)
+                    r += inputR[t] * cos(angle) - inputI[t] * sin(angle)
+                    i += inputR[t] * sin(angle) + inputI[t] * cos(angle)
+                }
+                #expect(abs(real[bin] - r) < 1e-8)
+                #expect(abs(imag[bin] - i) < 1e-8)
+            }
+        }
+    }
+}
+
 struct BeatGridTests {
     @Test func beatsAndPhrases() {
         let grid = BeatGrid(bpm: 120, firstBeat: 0.5) // 0.5 s per beat, 2 s per bar, 16 s per phrase

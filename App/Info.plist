@@ -87,7 +87,7 @@
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://github.com/acts-seven/groovelight/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/acts-seven/nu-music/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>Wym6uFHSK9ckipiADwnaKTmozNFAelvU8sRiV3jfqxo=</string>
 	<key>UTExportedTypeDeclarations</key>

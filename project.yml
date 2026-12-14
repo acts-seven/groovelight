@@ -87,7 +87,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         # Updates (Sparkle): the appcast published with each GitHub release, signed with the EdDSA key below.
-        SUFeedURL: https://github.com/acts-seven/groovelight/releases/latest/download/appcast.xml
+        SUFeedURL: https://github.com/acts-seven/nu-music/releases/latest/download/appcast.xml
         SUPublicEDKey: Wym6uFHSK9ckipiADwnaKTmozNFAelvU8sRiV3jfqxo=
         SUEnableInstallerLauncherService: true
         # Music the app can be opened with (Open With, the Dock icon, the command line tool): imported. Alternate, so

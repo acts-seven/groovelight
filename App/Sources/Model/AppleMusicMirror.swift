@@ -33,16 +33,25 @@ final class AppleMusicMirror {
             let names = chunk.map { Self.quote($0.title) }.joined(separator: ", ")
             let sizes = chunk.map { String($0.fileSize) }.joined(separator: ", ")
             let script = """
-            set names to {\(names)}
-            set sizes to {\(sizes)}
+            -- nameList, not names: "names" is Music's own terminology and shadows the script's variable.
+            set nameList to {\(names)}
+            set sizeList to {\(sizes)}
             set done to 0
             tell application "Music"
-                repeat with i from 1 to count of names
-                    set nm to item i of names
-                    set sz to item i of sizes
-                    repeat with t in (every track of library playlist 1 whose name is nm and size is sz)
+                repeat with i from 1 to count of nameList
+                    set nm to item i of nameList
+                    set sz to item i of sizeList
+                    -- Exact title and size first; then the size alone (titles get edited in Music); then a title
+                    -- that is unique in the library (a re-encoded or re-imported copy has another size).
+                    set targets to (every track of library playlist 1 whose name is nm and size is sz)
+                    if (count of targets) is 0 then set targets to (every track of library playlist 1 whose size is sz)
+                    if (count of targets) is 0 then
+                        set byName to (every track of library playlist 1 whose name is nm)
+                        if (count of byName) is 1 then set targets to byName
+                    end if
+                    repeat with t in targets
                         try
-                            set favorited of (contents of t) to true
+                            set favorited of t to true
                             set done to done + 1
                         end try
                     end repeat

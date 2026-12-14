@@ -248,6 +248,7 @@ targets:
       - App/Sources/Support/Theme.swift
       - App/Sources/Support/AppTheme.swift
       - App/Sources/Model/PlaybackOptions.swift
+      - App/Sources/Model/LegacyMixGrids.swift
     dependencies:
       - package: GroovelightKit
         product: PlayerCore

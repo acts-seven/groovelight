@@ -231,4 +231,35 @@ struct MixPlannerPhraseTests {
         #expect(MixPlanner.planFinalPhrase(outgoing: outgoing, incoming: incoming, at: 170,
                                            duration: 200, crossfade: 8, pitchMode: .keyLock).keyLock)
     }
+
+    // MARK: - Drift-corrected tempo matching
+
+    @Test func driftCorrectionKeepsTheRateWhenBothSongsAreSteady() {
+        let rate = MixPlanner.driftCorrectedRate(outgoingPeriod: 0.48, outgoingLastResidual: 0,
+                                                 incomingPeriod: 0.48, incomingLastResidual: 0,
+                                                 outgoingRate: 1, beatCount: 128)
+        #expect(rate == 1)
+    }
+
+    @Test func driftCorrectionTracksASlowOutgoingEnd() {
+        // The outgoing ends 10 ms late (it drifts slower), the incoming is steady: the incoming must slow down too.
+        let rate = MixPlanner.driftCorrectedRate(outgoingPeriod: 0.48, outgoingLastResidual: 0.010,
+                                                 incomingPeriod: 0.48, incomingLastResidual: 0,
+                                                 outgoingRate: 1, beatCount: 128)
+        let corrected = try? #require(rate)
+        #expect(corrected != nil)
+        #expect(corrected! < 1)
+        // After correction the two spans over the overlap agree.
+        let beats = 127.0
+        let outgoingSpan = 0.48 * beats + 0.010
+        let incomingSpan = 0.48 * beats + 0
+        #expect(abs(outgoingSpan - incomingSpan / corrected!) < 1e-12)
+    }
+
+    @Test func driftCorrectionRefusesAnImplausibleStretch() {
+        let rate = MixPlanner.driftCorrectedRate(outgoingPeriod: 0.48, outgoingLastResidual: 1.0,
+                                                 incomingPeriod: 0.48, incomingLastResidual: -1.0,
+                                                 outgoingRate: 1, beatCount: 128)
+        #expect(rate == nil)
+    }
 }

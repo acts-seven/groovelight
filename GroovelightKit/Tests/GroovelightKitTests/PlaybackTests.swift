@@ -170,6 +170,17 @@ struct PlaybackTests {
         }
     }
 
+    /// A valid WAV with no audio frames: the decoder opens, reports a format, and renders nothing.
+    static func emptyWAV(in directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("empty-\(UUID().uuidString).wav")
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 44_100,
+                                       AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 16,
+                                       AVLinearPCMIsFloatKey: false]
+        _ = try AVAudioFile(forWriting: url, settings: settings)
+        return url
+    }
+
     /// The same songs with a measured beat grid, so mixes are planned on phrases.
     static func gridded(_ items: [PlayableItem], bpm: Double, barsPerPhrase: Int) -> [PlayableItem] {
         items.map { item in
@@ -638,7 +649,8 @@ struct PlaybackTests {
         defer { player.stop() }
         try await Task.sleep(for: .milliseconds(200))
         player.next()
-        #expect(player.isMixing)
+        // The handoff is committed only after the incoming deck renders its first frame.
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         #expect(player.queue.current?.id == 1)
         #expect(!player.isAutomixing && !player.beatmatchEnabled)
         try await Self.waitForPlayback(upTo: 6) { !player.isMixing }
@@ -672,7 +684,8 @@ struct PlaybackTests {
         defer { player.stop() }
         try await Task.sleep(for: .milliseconds(200))
         player.next()
-        #expect(player.isMixing && player.queue.current?.id == 1)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
+        #expect(player.queue.current?.id == 1)
     }
 
     @Test(.timeLimit(.minutes(1))) func oneShotNextEscapesRepeatOne() async throws {
@@ -687,7 +700,8 @@ struct PlaybackTests {
         defer { player.stop() }
         try await Task.sleep(for: .milliseconds(200))
         player.next()
-        #expect(player.isMixing && player.queue.current?.id == 1)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
+        #expect(player.queue.current?.id == 1)
     }
 
     @Test(.timeLimit(.minutes(1))) func repeatedOneShotNextReplacesThePendingRequest() async throws {
@@ -850,7 +864,8 @@ struct PlaybackTests {
         defer { player.stop() }
         try await Task.sleep(for: .milliseconds(200))
         player.mixNextNow()
-        #expect(player.isMixing && callbacks == 0)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
+        #expect(callbacks == 0)
     }
 
     #if os(macOS)
@@ -948,7 +963,9 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(400))
         player.next()
-        for _ in 0..<200 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
+        // The mix is armed until its first rendered frame, then the fade runs to its natural end.
+        try await Self.waitForPlayback(upTo: 4) { player.isMixing }
+        try await Self.waitForPlayback(upTo: 10) { !player.isMixing }
         #expect(player.queue.current?.id == 1)
         #expect(abs(player.deckMatchRates[player.currentDeckIndex] - 1) < 0.001, "a song that cannot be matched plays at its own speed")
         player.stop()
@@ -985,7 +1002,8 @@ struct PlaybackTests {
 
         // Dragging the fader away from the playing deck brings the next song in to blend with.
         player.setCrossfader(0.75)
-        #expect(player.isMixing)
+        // The manual blend begins once the incoming deck has rendered its first frame.
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         #expect(player.isManualMix)
         #expect(player.queue.current?.id == 1)
         let outgoing = 0.5 * cos(0.75 * Double.pi / 2)
@@ -1018,7 +1036,7 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(400))
         player.mixNextNow()
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         try await Task.sleep(for: .milliseconds(300))
 
         // The fader follows the mix.
@@ -1043,7 +1061,7 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(400))
         player.mixNextNow()
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         try await Task.sleep(for: .milliseconds(200))
 
         player.setCrossfader(0.3)
@@ -1068,7 +1086,7 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(500))
         player.mixNextNow()
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         #expect(player.queue.current?.id == 1) // the queue hands over when the overlap starts
         for _ in 0..<60 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
         #expect(!player.isMixing)
@@ -1087,7 +1105,7 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(400))
         player.mixNextNow()
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         for _ in 0..<100 where player.isMixing { try await Task.sleep(for: .milliseconds(50)) }
         #expect(!player.isMixing)
         player.stop()
@@ -1114,7 +1132,7 @@ struct PlaybackTests {
         try await Task.sleep(for: .milliseconds(700))
         let started = ContinuousClock.now
         player.mixNextNow()
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         #expect(player.queue.current?.id == 1)
         try await Task.sleep(for: .seconds(5))
         let progress = player.mixProgress
@@ -1438,7 +1456,7 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(400))
         player.mixNextNow()
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
 
         // Before the middle: the outgoing deck still has its low end.
         for _ in 0..<40 where player.mixProgress < 0.35 { try await Task.sleep(for: .milliseconds(50)) }
@@ -1479,12 +1497,201 @@ struct PlaybackTests {
         player.play(items)
         try await Task.sleep(for: .milliseconds(400))
         player.setCrossfader(0.5)
-        #expect(player.isMixing)
+        try await Self.waitForPlayback(upTo: 2) { player.isMixing }
         // Linear at the midpoint: a quarter of the volume on each deck (equal power would give ~0.354).
         #expect(abs(Double(player.deckOutputVolumes[0]) - 0.25) < 0.01)
         #expect(abs(Double(player.deckOutputVolumes[1]) - 0.25) < 0.01)
         player.stop()
     }
+    /// A valid incoming file with no audio frames must not hand the queue over: the outgoing song keeps playing.
+    @Test(.timeLimit(.minutes(1)))
+    func scheduledMixDoesNotCommitAnIncomingDeckThatNeverRenders() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-empty-incoming-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var items = Self.gridded(try Self.tones(8, albums: ["X", "Y"], in: directory), bpm: 120, barsPerPhrase: 8)
+        // A real, openable decoder that simply has nothing to decode (not a missing file).
+        items[1].url = try Self.emptyWAV(in: directory)
+        items[1].duration = 8
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Self.waitForPlayback(upTo: 3) { player.state == .playing && player.currentTime > 0.05 }
+
+        player.next()
+        let deadline = ContinuousClock.now + .seconds(8)
+        while player.lastError == nil, player.queue.current?.id == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(player.queue.current?.id == 0, "the outgoing song must stay current when the incoming deck never renders")
+        #expect(player.activeDeckIndex == 0)
+        #expect(player.state == .playing)
+        #expect(player.pendingMixStart == nil)
+        #expect(!player.isMixing)
+        #expect(player.lastError != nil)
+    }
+
+    /// A timed (unscheduled) handoff is addressable too: an idle-deck failure aborts it in place.
+    @Test(.timeLimit(.minutes(1)))
+    func unscheduledPendingHandoffAbortsWhenTheIncomingDeckFails() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-unscheduled-abort-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(3, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Self.waitForPlayback(upTo: 3) { player.state == .playing && player.currentTime > 0.05 }
+
+        player.next()
+        // No grid: the plan is timed, so the queue stays put until the incoming deck renders.
+        #expect(player.pendingMixStart == nil)
+        #expect(!player.isMixing && player.queue.current?.id == 0)
+        let failure = NSError(domain: "nu-music-tests", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "The decoder failed."])
+        player.engineError(deck: player.incomingDeck, failure)
+
+        #expect(player.queue.current?.id == 0, "an idle-deck failure must not advance the queue")
+        #expect(player.activeDeckIndex == 0)
+        #expect(player.state == .playing)
+        #expect(!player.isMixing)
+        #expect(player.lastError == "The decoder failed.")
+    }
+
+    /// Turning bit-perfect on while the matched tempo is easing back must cancel that return and clear both faders.
+    @Test(.timeLimit(.minutes(1)))
+    func bitPerfectCancelsTempoReturnAndClearsMatchRates() async throws {
+        guard let device = OutputDevice.systemDefault else { return }
+        let directory = URL.temporaryDirectory.appending(path: "nu-bp-tempo-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var items = try [Self.tone(seconds: 12, sampleRate: device.sampleRate, album: "X", in: directory),
+                         Self.tone(seconds: 12, sampleRate: device.sampleRate, album: "Y", in: directory)]
+        items[0].bpm = 480
+        items[1].bpm = 496
+        for index in items.indices {
+            items[index].beatPhase = 0
+            items[index].beatsPerBar = 4
+            items[index].barsPerPhrase = 8
+            items[index].gridLocked = true
+        }
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        defer {
+            player.stop()
+            player.bitPerfect = false
+        }
+        player.play(items)
+        try await Task.sleep(for: .milliseconds(150))
+        player.next()
+        try await Self.waitForPlayback(upTo: 3) { player.isMixing }
+        let matched = 480.0 / 496.0
+        #expect(abs(player.currentDeckRate - matched) < 0.001)
+        try await Self.waitForPlayback(upTo: 8) { !player.isMixing }
+        // The one-shot mix leaves the song at the matched tempo, then eases it back toward its own.
+        try await Self.waitForPlayback(upTo: 4) { player.currentDeckRate > matched + 0.005 }
+
+        player.bitPerfect = true
+        #expect(player.deckMatchRateValues.allSatisfy { $0 == nil })
+        #expect(abs(player.currentDeckRate - 1) < 0.0001)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(player.deckMatchRateValues.allSatisfy { $0 == nil }, "a stale tempo return must not restart under bit-perfect")
+        #expect(abs(player.currentDeckRate - 1) < 0.0001)
+    }
+
+    /// A ReadAhead completion keyed to the old item still belongs to the same queue entry after a metadata edit.
+    @Test(.timeLimit(.minutes(1)))
+    func readAheadCompletionSurvivesMetadataOnlyQueueUpdate() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-ahead-metadata-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(2, albums: ["X", "Y"], in: directory)
+        ReadAhead.shared.isEnabled = true
+        defer { ReadAhead.shared.isEnabled = false }
+        let player = PlaybackController()
+        player.volume = 0
+        player.play(items)
+        defer { player.stop() }
+
+        // The background read is still running; the analysis arrives first, as it does from the scanner.
+        var updated = items[1]
+        updated.bpm = 128
+        updated.beatPhase = 0.25
+        updated.barsPerPhrase = 8
+        updated.firstKick = 0.25
+        player.updateAnalysis(from: updated)
+
+        try await Self.waitForPlayback(upTo: 3) { player.hasEnqueuedNext }
+        #expect(player.enqueuedNextItem?.bpm == 128)
+        #expect(player.enqueuedNextItem?.hasSameIdentity(as: items[1]) == true)
+    }
+
+    @Test func playableIdentityDistinguishesDifferentQueueEntries() {
+        let base = PlayableItem(id: 7, url: URL(fileURLWithPath: "/unused-identity-a"), title: "A",
+                                artist: "", album: "", duration: 10)
+        var metadataOnly = base
+        metadataOnly.title = "A (remastered)"
+        metadataOnly.bpm = 128
+        metadataOnly.beatPhase = 0.25
+        #expect(metadataOnly.hasSameIdentity(as: base))
+        var otherID = base
+        otherID.id = 8
+        #expect(!otherID.hasSameIdentity(as: base))
+        var otherURL = base
+        otherURL.url = URL(fileURLWithPath: "/unused-identity-b")
+        #expect(!otherURL.hasSameIdentity(as: base))
+        var otherStart = base
+        otherStart.startTime = 1
+        #expect(!otherStart.hasSameIdentity(as: base))
+        var otherEnd = base
+        otherEnd.endTime = 9
+        #expect(!otherEnd.hasSameIdentity(as: base))
+    }
+
+    #if os(macOS)
+    /// The device that captured the rate gets it back, not whichever output is current when bit-perfect is turned off.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"] != nil
+        && ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT_ALT"] != nil), .timeLimit(.minutes(1)))
+    func bitPerfectRestoresTheOriginalDeviceSampleRateAfterOutputChange() async throws {
+        let originalText = try #require(ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"])
+        let replacementText = try #require(ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT_ALT"])
+        let originalID = try #require(UInt32(originalText))
+        let replacementID = try #require(UInt32(replacementText))
+        let original = OutputDevice(id: originalID)
+        let replacement = OutputDevice(id: replacementID)
+        try #require(original.id != replacement.id, "The two output devices must be different.")
+        let savedOriginalRate = original.sampleRate
+        let savedReplacementRate = replacement.sampleRate
+        defer {
+            _ = original.switchTo(sampleRate: savedOriginalRate)
+            _ = replacement.switchTo(sampleRate: savedReplacementRate)
+        }
+        let captureRate = original.supports(sampleRate: 44_100) ? 44_100 : original.sampleRate
+        let replacementRate = replacement.supports(sampleRate: 48_000) ? 48_000 : replacement.sampleRate
+        guard abs(captureRate - replacementRate) >= 1 else { return }
+        try #require(original.switchTo(sampleRate: captureRate))
+        try #require(replacement.switchTo(sampleRate: replacementRate))
+
+        let player = PlaybackController()
+        try player.routeOutput(to: original)
+        defer {
+            player.stop()
+            player.bitPerfect = false
+        }
+        player.bitPerfect = true
+        #expect(player.bitPerfectOriginalDeviceID == original.id)
+        try player.routeOutput(to: replacement)
+
+        player.bitPerfect = false
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(abs(original.sampleRate - captureRate) < 1)
+        #expect(abs(replacement.sampleRate - replacementRate) < 1,
+                "the current output must not receive the original device's rate")
+    }
+    #endif
 }
 
 /// Loudness measurement (EBU R128) against known levels.
@@ -1657,6 +1864,7 @@ struct OutputDeviceTests {
         #expect(player.selectOutputDevice(second))
         #expect(player.outputDeviceIDs == [second.id, second.id])
     }
+
 }
 
 struct OutputFormatTests {

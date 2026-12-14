@@ -97,6 +97,30 @@ final class LegacyMixGrids {
         startWorker()
     }
 
+    /// Phrase fields a legacy validation may publish.
+    struct PhraseMetadata: Equatable, Sendable {
+        var barsPerPhrase: Int?
+        var phraseStartBar: Int?
+    }
+
+    /// A re-analysis may refresh tempo, phase and cue metadata, but a measured phrase length wins over a new guess.
+    /// The phrase origin is only meaningful for the phrase length it was measured with.
+    static func mergedPhraseMetadata(measuredBarsPerPhrase: Int?, measuredPhraseStartBar: Int?,
+                                     analysis: AudioAnalysis) -> PhraseMetadata {
+        let analysedBars = analysis.grid?.barsPerPhrase
+        // A row with no measured phrase takes this pass as a whole.
+        guard let measuredBarsPerPhrase else {
+            return PhraseMetadata(barsPerPhrase: analysedBars,
+                                  phraseStartBar: analysis.phraseOriginKnown == true ? analysis.grid?.phraseStartBar : nil)
+        }
+        // The measured phrase length stands. Its origin only moves when this pass measured
+        // the same phrase length; another guess cannot reinterpret where the phrase starts.
+        let samePhraseLength = analysedBars == measuredBarsPerPhrase
+        return PhraseMetadata(barsPerPhrase: measuredBarsPerPhrase,
+                              phraseStartBar: samePhraseLength && analysis.phraseOriginKnown == true
+                                  ? analysis.grid?.phraseStartBar : measuredPhraseStartBar)
+    }
+
     private typealias Candidate = (track: Track, version: Int?)
 
     private nonisolated static func candidate(_ id: Int64, in db: Database) throws -> Candidate? {
@@ -177,11 +201,14 @@ final class LegacyMixGrids {
         if cache.count > 8 { cache.removeFirst() }
         // Only a successfully measured grid supplies new tempo. Classification and cue fields must
         // always reflect this pass, including when the audio does not support synchronized playback.
+        let phrase = Self.mergedPhraseMetadata(measuredBarsPerPhrase: current.barsPerPhrase,
+                                               measuredPhraseStartBar: current.phraseStartBar,
+                                               analysis: result)
         if let grid = result.grid {
             current.bpmExact = grid.bpm
             current.beatsPerBar = grid.beatsPerBar
-            current.barsPerPhrase = grid.barsPerPhrase
         }
+        current.barsPerPhrase = phrase.barsPerPhrase
         current.beatPhase = result.grid?.firstBeat
         current.openingVerifications = result.openingVerifications
         current.firstKickAt = result.firstKick
@@ -189,7 +216,7 @@ final class LegacyMixGrids {
         current.beatConfidence = result.grid?.confidence
         current.downbeatConfidence = result.grid?.downbeatConfidence
         current.gridStability = result.stability?.rawValue ?? "insufficient"
-        current.phraseStartBar = result.phraseOriginKnown == true ? result.grid?.phraseStartBar : nil
+        current.phraseStartBar = phrase.phraseStartBar
         apply(current)
     }
 }

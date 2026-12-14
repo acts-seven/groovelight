@@ -139,6 +139,27 @@ public enum MixPlanner {
                        pitchMode: pitchMode)
     }
 
+/// The incoming playback rate that keeps the two songs in phase across a whole overlap, not just at its
+    /// start. Tempo matching only the opening leaves the end out of phase when either song's tempo drifts (an old
+    /// record, a rip at a slightly wrong speed); a DJ rides the pitch to fix it. Solving for the average period
+    /// over the overlap puts the first and the last beat together.
+    ///
+    /// Periods are seconds per beat and residuals the measured offsets of the first and last beat, both in the
+    /// source's own time. Returns nil when the correction would be larger than `maxStretch` (nothing musical left).
+    public static func driftCorrectedRate(outgoingPeriod: Double, outgoingLastResidual: Double,
+                                          incomingPeriod: Double, incomingLastResidual: Double,
+                                          outgoingRate: Double, beatCount: Int,
+                                          maxStretch: Double = 0.03) -> Double? {
+        guard outgoingPeriod > 0, incomingPeriod > 0, outgoingRate > 0, beatCount >= 2 else { return nil }
+        let beats = Double(beatCount - 1)
+        let outgoingSpan = outgoingPeriod * beats + outgoingLastResidual
+        let incomingSpan = incomingPeriod * beats + incomingLastResidual
+        guard outgoingSpan > 0, incomingSpan > 0 else { return nil }
+        let rate = outgoingRate * incomingSpan / outgoingSpan
+        guard rate.isFinite, rate > 0, abs(rate / outgoingRate - 1) <= maxStretch else { return nil }
+        return rate
+    }
+
     /// The next boundary of `outgoing` at or after `time` a mix could start on: a phrase boundary when it is
     /// within `maxWait` seconds, otherwise the next bar boundary; `nil` when even a bar is further than `maxWait`.
     /// `bars` is how many whole bars lie between `time` and `start` (0 when it is less than a bar away).

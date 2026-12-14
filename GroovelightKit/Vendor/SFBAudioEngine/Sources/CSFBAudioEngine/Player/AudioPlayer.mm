@@ -698,6 +698,7 @@ bool sfb::AudioPlayer::formatWillBeGaplessIfEnqueued(AVAudioFormat *format) cons
 // MARK: - Playback Control
 
 bool sfb::AudioPlayer::play(NSError **error) noexcept {
+    renderedFrameCount_.store(0, std::memory_order_relaxed);
     auto didStartEngine = false;
     auto wasPlaying = false;
     {
@@ -774,6 +775,7 @@ bool sfb::AudioPlayer::resume() noexcept {
 }
 
 void sfb::AudioPlayer::stop() noexcept {
+    renderedFrameCount_.store(0, std::memory_order_relaxed);
     const auto didStopEngine = stopEngineIfRunning();
 
     clearDecoderQueue();
@@ -1685,6 +1687,7 @@ OSStatus sfb::AudioPlayer::render(BOOL &isSilence, const AudioTimeStamp &timesta
 
     // Enqueue frames rendered event(s)
     if (framesRead > 0) [[likely]] {
+        renderedFrameCount_.fetch_add(framesRead, std::memory_order_relaxed);
         enqueueFramesRenderedEvents(framesRead, audioTimestamp);
     } else {
         isSilence = YES;

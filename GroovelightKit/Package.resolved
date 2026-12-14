@@ -1,5 +1,5 @@
 {
-  "originHash" : "f4d0659afe49e9e53ed2b084902296603c2ad07ca36428c410aede524b923fe5",
+  "originHash" : "f991cc9a0248cf5b63eb0a36e42939280f8a3573d913a6bc6592b001e1a9e6e4",
   "pins" : [
     {
       "identity" : "avfaudioextensions",
@@ -161,6 +161,24 @@
       "state" : {
         "revision" : "52f73460dc04ba789ad3007ad004faa328b732dd",
         "version" : "0.1.2"
+      }
+    },
+    {
+      "identity" : "sparkle",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sparkle-project/Sparkle",
+      "state" : {
+        "revision" : "ab7d71291238df6e0492143b120c9b696a35f603",
+        "version" : "2.10.1"
+      }
+    },
+    {
+      "identity" : "swift-argument-parser",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-argument-parser",
+      "state" : {
+        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
+        "version" : "1.8.2"
       }
     },
     {

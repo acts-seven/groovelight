@@ -216,6 +216,9 @@ class AudioPlayer final {
     std::atomic<double> songOriginSeconds_{NAN};
     std::atomic_uint64_t renderGeneration_{0};
     std::atomic_uint64_t firstRenderedHostTime_{0};
+    // Frames actually rendered since the last play/stop. Stays at zero when a decoder yields no audio,
+    // so a handoff can tell a deck that is really sounding from one that only reached play().
+    std::atomic_uint64_t renderedFrameCount_{0};
     static_assert(std::atomic<double>::is_always_lock_free);
     uint64_t hostTimeForSongTime(double songTime) const noexcept;
     bool pause() noexcept;

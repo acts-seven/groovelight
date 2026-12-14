@@ -6,7 +6,7 @@
 
 - Repository: `https://github.com/acts-seven/groovelight`
 - Bundle identifier: `dev.actsseven.numusic`
-- Current shipped release: **0.9.19 (build 19)**, commit `fc7f69d`
+- Current release: **0.9.20 (build 20)**, tag `v0.9.20`; previous shipped release **0.9.19 (build 19)**, commit `fc7f69d`
 - Minimum macOS: **15.0**
 - Primary language/tooling: **Swift 6**, SwiftUI, CoreAudio, GRDB/SQLite, XcodeGen
 
@@ -20,10 +20,11 @@ Keep these core experiences:
 - Phrase-aligned transitions, kick-anchored beat grids, first-kick cueing, and one master tempo for an Auto Mix set.
 - Fast library browsing, search, playlists, favourites, queueing, context menus, volume, playback controls, and reliable background analysis.
 - A unified, intelligent dashboard with clear status and progressive disclosure of advanced controls.
+- Volume that always works on the selected output, and a one-shot **Next** transition (8, 12, 16 or 24 bars) even when Auto Mix is off.
 
 Do **not** add manual-DJ surfaces such as a draggable crossfader, deck pitch controls, jog wheels, cue/loop controls, or per-deck mixer controls. The internal two-deck engine stays because autonomous crossfades need it.
 
-**Current decision:** the user rejected a proposed dashboard rebuild/0.9.20 cleanup and said **“leave it as is.”** Do not resume that cleanup or cut 0.9.20 unless the user explicitly asks again.
+**Current decision:** the user rejected the proposed dashboard rebuild/cleanup and said **“leave it as is.”** That cleanup remains out of scope. The separate 0.9.20 release for volume, output selection and Next transitions is explicitly approved.
 
 ## Working style
 

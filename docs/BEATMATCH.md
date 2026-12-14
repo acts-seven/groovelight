@@ -2,7 +2,7 @@
 
 Turn on **Controls → Auto Mix** (⇧⌘M by default) or use the same switch in **Settings → Playback**. Pick songs in the order you want to hear them. **Next** mixes sooner. **Play Now** on a later queue entry brings just that song forward. When the queue runs low, Auto Mix can append library suggestions after your choices.
 
-Turn Auto Mix off for gapless playback. Legacy fade lengths and beatmatching preferences are ignored. Switching on bit-perfect output turns Auto Mix off, and enabling Auto Mix releases bit-perfect output.
+Turn Auto Mix off for gapless playback. **Next still performs a one-shot transition** of the length chosen in Settings → Playback → Up Next (8, 12, 16 or 24 bars, default 8) without turning Auto Mix on. Legacy fade lengths and beatmatching preferences are ignored. Switching on bit-perfect output turns Auto Mix off, and enabling Auto Mix releases bit-perfect output.
 
 ## How transitions work
 
@@ -12,7 +12,8 @@ Turn Auto Mix off for gapless playback. Legacy fade lengths and beatmatching pre
 | --- | --- |
 | Verified or user-locked grids within 6% | Match the incoming downbeat to the device clock. Prefer a 16-bar overlap on a phrase boundary and allow shorter departures when necessary. The last kick helps exclude trailing silence. |
 | Next on compatible grids | Aim for the next playable bar and a four-bar handoff. Check enough surrounding beats for drift before committing. |
-| Matched transition ends | Ease back to the song’s own tempo over roughly eight bars, preserving the playback speed setting. Pause suspends the return. |
+| Next with Auto Mix off | One-shot only. Require both bar grids, match tempo without guessing an octave, prefer a phrase within one bar, then overlap exactly the selected 8/12/16/24 bars clipped to the music available. Without a shared grid, use a dry blend of the same length and leave both songs at their own tempo. Auto Mix stays off. |
+| Matched transition ends | Ease back to the song’s own tempo over roughly eight bars, preserving the playback speed setting. Pause suspends the return. A one-shot Next uses the same recovery while Auto Mix remains off. |
 | Reliable grids too far apart | Echo the outgoing song briefly at a delay derived from its beat and play the incoming song at its own speed. |
 | Unverified rhythm or missed launch | Use a short timed blend without stretching the incoming song. A BPM tag alone cannot establish where a bar starts. |
 
@@ -33,6 +34,7 @@ Direct playback can start at the first detected kick. An explicit seek wins. Aut
 | `MixRecommender` | `GroovelightKit/Sources/BeatKit/MixRecommender.swift` | Ranks candidates by tempo error and Camelot-key distance. |
 | `TempoAnalyzer` | `GroovelightKit/Sources/LibraryKit/TempoAnalyzer.swift` | Measures timing, grid evidence and key for the library. |
 | Auto Mix | `PlaybackController.isAutomixing` | Plans the handoff, schedules both decks and restores tempo. |
+| One-shot Next | `PlaybackController.oneShotNextEnabled`, `nextTransitionBars` | Plans an explicit Next mix without enabling Auto Mix; macOS enables it, iOS keeps hard-skip Next. |
 
 ## Dual waveform in the player bar
 

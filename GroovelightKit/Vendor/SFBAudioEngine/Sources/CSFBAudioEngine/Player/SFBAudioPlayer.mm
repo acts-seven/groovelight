@@ -133,6 +133,7 @@ NSErrorDomain const SFBAudioPlayerErrorDomain = @"org.sbooth.AudioEngine.AudioPl
 - (uint64_t)scheduledRenderHostTime { return _player->startHostTime_.load(); }
 - (void)setScheduledRenderHostTime:(uint64_t)time { _player->startHostTime_.store(time); }
 - (uint64_t)firstRenderedHostTime { return _player->firstRenderedHostTime_.load(); }
+- (uint64_t)renderedFrameCount { return _player->renderedFrameCount_.load(); }
 - (double)sourceRenderRate { return _player->renderRate_.load(); }
 - (void)setSourceRenderRate:(double)rate {
     if (rate > 0 && std::isfinite(rate) && _player->renderRate_.exchange(rate) != rate)

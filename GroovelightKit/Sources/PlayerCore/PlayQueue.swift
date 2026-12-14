@@ -49,6 +49,12 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
                         isLocked: locked)
     }
 
+    /// The same queue entry: metadata or analysis may change, but its identity does not.
+    /// A CUE track's start and end are part of the entry (tracks of one file share its URL).
+    public func hasSameIdentity(as other: PlayableItem) -> Bool {
+        id == other.id && url == other.url && startTime == other.startTime && endTime == other.endTime
+    }
+
     public var usesBarGrid: Bool {
         measuredGrid != nil && (gridLocked == true || (downbeatConfidence ?? 0) >= 0.5)
     }
@@ -75,59 +81,113 @@ public struct PlayableItem: Hashable, Sendable, Identifiable {
         var evidence: OpeningVerification?
     }
 
-    /// Independent attacks on the actual outgoing beats must support the proposed
-    /// overlap. A steady but displaced grid, a silent outro, and a missed endpoint
-    /// cannot substantiate a phase-aligned mix.
-    func verifiesDeparture(at start: Double, length: Double, into opening: MixOpening,
-                           outgoingRate: Double, incomingRate: Double) -> Bool {
-        guard let grid = measuredGrid, outgoingRate > 0, incomingRate > 0 else { return false }
-        if grid.isLocked { return true }
+    /// Everything the phase check of one overlap needs, once both sources are located.
+    private struct DepartureTiming {
+        let grid: BeatGrid
+        let opening: MixOpening
+        let outgoing: TimingTrend
+        let incoming: TimingTrend
+        let outgoingRate: Double
+        let incomingRate: Double
+        let count: Int
+        let marks: [Int?]
+        let sampleRate: Double
+        let incomingSampleRate: Double
+
+        var uncertainty: Double { incoming.uncertainty / incomingRate + outgoing.uncertainty / outgoingRate }
+        var precision: Double { 2 / (sampleRate * outgoingRate) + 2 / (incomingSampleRate * incomingRate) }
+
+        // Residuals are measured against each source's own grid. On the render clock the two periods may also
+        // differ, even after rate matching.
+        func relative(_ input: Double, _ output: Double) -> Double {
+            (opening.grid.secondsPerBeat / incomingRate - grid.secondsPerBeat / outgoingRate) * Double(count - 1)
+                + input / incomingRate - output / outgoingRate
+        }
+
+        var startOffset: Double { incoming.firstSignedResidual / incomingRate - outgoing.firstSignedResidual / outgoingRate }
+        var endOffset: Double { relative(incoming.lastSignedResidual, outgoing.lastSignedResidual) }
+
+        /// A steady offset survives the drift checks: both ends of this actual pair must agree in output seconds.
+        var verifies: Bool {
+            guard let incomingChange = incoming.detectedEndpointChange,
+                  let outgoingChange = outgoing.detectedEndpointChange else { return false }
+            return max(abs(startOffset), abs(endOffset)) + precision <= 0.001
+                && abs(relative(incoming.projectedDrift, outgoing.projectedDrift)) + uncertainty <= 0.001
+                && abs(relative(incoming.firstToLastResidualChange, outgoing.firstToLastResidualChange)) + precision <= 0.001
+                && abs(relative(incomingChange, outgoingChange)) + precision <= 0.001
+        }
+    }
+
+    /// Locates the beats of an overlap and their measured attacks, or nil when the pair cannot be substantiated.
+    private func departureTiming(at start: Double, length: Double, into opening: MixOpening,
+                                 outgoingRate: Double, incomingRate: Double) -> DepartureTiming? {
+        guard let grid = measuredGrid, outgoingRate > 0, incomingRate > 0 else { return nil }
         guard let track = timingEvidence?.trackBeatEvidence,
               let count = Int(exactly: ceil(length / grid.secondsPerBeat - 0.00001)),
               (2...OpeningVerification.bars * grid.beatsPerBar).contains(count),
               let first = Int(exactly: ((start - grid.firstBeat) / grid.secondsPerBeat).rounded()),
-              abs(grid.beatTime(first) - start) <= 0.001 else { return false }
+              abs(grid.beatTime(first) - start) <= 0.001 else { return nil }
         let (last, overflow) = first.addingReportingOverflow(count - 1)
         guard !overflow, let outgoing = track.trend(first: first, last: last, period: grid.secondsPerBeat,
                                                    beatsPerBar: grid.beatsPerBar),
-              outgoing.verified, let outgoingChange = outgoing.detectedEndpointChange else { return false }
+              outgoing.verified else { return nil }
         let index = first - track.firstBeat
         let marks = Array(track.signedMicroseconds[index..<(index + count)])
         let absolute = marks.compactMap { $0.map { abs(Double($0)) } }.sorted()
         guard absolute.count * 8 >= count * 5,
               absolute[Int(ceil(Double(absolute.count) * 0.95)) - 1] <= 35_000,
-              abs(outgoing.firstSignedResidual) <= 0.015, abs(outgoing.lastSignedResidual) <= 0.015 else { return false }
+              abs(outgoing.firstSignedResidual) <= 0.015, abs(outgoing.lastSignedResidual) <= 0.015 else { return nil }
         for quarter in 0..<4 {
             let block = marks[(quarter * count / 4)..<((quarter + 1) * count / 4)]
             let hits = block.compactMap { $0 }.sorted()
-            guard !hits.isEmpty, hits.count * 2 >= block.count, abs(Double(hits[hits.count / 2])) <= 15_000 else { return false }
+            guard !hits.isEmpty, hits.count * 2 >= block.count, abs(Double(hits[hits.count / 2])) <= 15_000 else { return nil }
         }
-        if opening.grid.isLocked { return true }
         guard let incomingTrack = opening.evidence?.trackBeatEvidence,
-              let incomingFirst = Int(exactly: ((opening.cue - opening.grid.firstBeat) / opening.grid.secondsPerBeat).rounded()) else { return false }
+              let incomingFirst = Int(exactly: ((opening.cue - opening.grid.firstBeat) / opening.grid.secondsPerBeat).rounded()) else { return nil }
         let (incomingLast, incomingOverflow) = incomingFirst.addingReportingOverflow(count - 1)
         guard !incomingOverflow, let incoming = incomingTrack.trend(first: incomingFirst, last: incomingLast,
                 period: opening.grid.secondsPerBeat, beatsPerBar: opening.grid.beatsPerBar),
-              incoming.verified, let incomingChange = incoming.detectedEndpointChange else { return false }
-        // Residuals are measured against each source's own grid. On the render
-        // clock the two periods may also differ, even after rate matching.
-        let periodChange = (opening.grid.secondsPerBeat / incomingRate - grid.secondsPerBeat / outgoingRate)
-            * Double(count - 1)
-        func relative(_ input: Double, _ output: Double) -> Double {
-            periodChange + input / incomingRate - output / outgoingRate
-        }
-        let uncertainty = incoming.uncertainty / incomingRate + outgoing.uncertainty / outgoingRate
-        let precision = 2 / (track.sampleRate * outgoingRate) + 2 / (incomingTrack.sampleRate * incomingRate)
-        // A steady offset survives the drift checks. Check both ends of this
-        // actual pair in output seconds before trusting the shared grid.
-        let startOffset = incoming.firstSignedResidual / incomingRate - outgoing.firstSignedResidual / outgoingRate
-        let endOffset = relative(incoming.lastSignedResidual, outgoing.lastSignedResidual)
-        return max(abs(startOffset), abs(endOffset)) + precision <= 0.001
-            && abs(relative(incoming.projectedDrift, outgoing.projectedDrift)) + uncertainty <= 0.001
-            && abs(relative(incoming.firstToLastResidualChange, outgoing.firstToLastResidualChange)) + precision <= 0.001
-            && abs(relative(incomingChange, outgoingChange)) + precision <= 0.001
+              incoming.verified else { return nil }
+        return DepartureTiming(grid: grid, opening: opening, outgoing: outgoing, incoming: incoming,
+                               outgoingRate: outgoingRate, incomingRate: incomingRate, count: count, marks: marks,
+                               sampleRate: track.sampleRate, incomingSampleRate: incomingTrack.sampleRate)
     }
 
+    /// Independent attacks on the actual outgoing beats must support the proposed
+    /// overlap. A steady but displaced grid, a silent outro, and a missed endpoint
+    /// cannot substantiate a phase-aligned mix.
+    func verifiesDeparture(at start: Double, length: Double, into opening: MixOpening,
+                           outgoingRate: Double, incomingRate: Double) -> Bool {
+        guard measuredGrid != nil else { return false }
+        if measuredGrid?.isLocked == true { return true }
+        if opening.grid.isLocked {
+            return departureTiming(at: start, length: length, into: opening,
+                                   outgoingRate: outgoingRate, incomingRate: incomingRate) != nil
+        }
+        return departureTiming(at: start, length: length, into: opening,
+                               outgoingRate: outgoingRate, incomingRate: incomingRate)?.verifies ?? false
+    }
+
+    /// The incoming playback rate for this overlap: the plain rate when the whole overlap already verifies, or a
+    /// small correction that rides a steady tempo drift so the end of the outgoing song stays in phase with the
+    /// start of the incoming one. A DJ does this by ear; without it, a song whose grid drifts by its outro cannot
+    /// be mixed even when its intro is perfect. Nil when no small correction makes the pair phase-accurate.
+    func correctedDepartureRate(at start: Double, length: Double, into opening: MixOpening,
+                                outgoingRate: Double, incomingRate: Double) -> Double? {
+        guard measuredGrid != nil, outgoingRate > 0, incomingRate > 0 else { return nil }
+        if measuredGrid?.isLocked == true { return incomingRate }
+        guard let timing = departureTiming(at: start, length: length, into: opening,
+                                           outgoingRate: outgoingRate, incomingRate: incomingRate) else { return nil }
+        if timing.verifies { return incomingRate }
+        guard !opening.grid.isLocked,
+              let corrected = MixPlanner.driftCorrectedRate(
+                outgoingPeriod: timing.grid.secondsPerBeat, outgoingLastResidual: timing.outgoing.lastSignedResidual,
+                incomingPeriod: timing.opening.grid.secondsPerBeat, incomingLastResidual: timing.incoming.lastSignedResidual,
+                outgoingRate: outgoingRate, beatCount: timing.count),
+              verifiesDeparture(at: start, length: length, into: opening,
+                                outgoingRate: outgoingRate, incomingRate: corrected) else { return nil }
+        return corrected
+    }
     /// The incoming grid and its opening evidence come from the same analysis. A
     /// different entry (even another downbeat of the same track) needs its own evidence.
     func verifiedOpening(cueAtFirstKick: Bool, preferPhrase: Bool) -> MixOpening? {

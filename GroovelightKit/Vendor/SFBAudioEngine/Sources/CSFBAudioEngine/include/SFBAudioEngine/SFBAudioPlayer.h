@@ -141,6 +141,8 @@ NS_SWIFT_NAME(AudioPlayer)
 @property(nonatomic) uint64_t scheduledRenderHostTime;
 /// Observed device timestamp of the first frame after starting a decoder; zero before it renders.
 @property(nonatomic, readonly) uint64_t firstRenderedHostTime;
+/// Frames actually rendered since the last play or stop; zero when a decoder produced no audio.
+@property(nonatomic, readonly) uint64_t renderedFrameCount;
 /// Source seconds consumed per wall-clock second by the downstream processing graph.
 @property(nonatomic) double sourceRenderRate;
 /// Project a file position onto the device clock using the last rendered frame, or zero before audio starts.

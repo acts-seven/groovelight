@@ -231,6 +231,8 @@ public final class PlaybackController {
     @ObservationIgnored private var armedMix: Task<Void, Never>?
     /// An explicit Next waiting for bit-perfect's device-rate restore before it may touch the idle deck.
     @ObservationIgnored private var pendingRequestedMix: PlayableItem?
+    /// The song an armed (scheduled or one-shot) handoff will start, so a failure can be attributed and aborted.
+    @ObservationIgnored private var armedItem: PlayableItem?
     @ObservationIgnored private var requestedMixWait: Task<Void, Never>?
     // Let the idle engine negotiate its source sample rate and render silence
     // before the cue, even when the main actor misses a ticker interval.
@@ -337,6 +339,11 @@ public final class PlaybackController {
     /// The two players; `deck` is the one playing the current song.
     @ObservationIgnored private let decks: [Deck]
     @ObservationIgnored private var activeIndex = 0
+
+    /// Each deck's tempo-match fader (nil: at its own tempo), for tests and diagnostics.
+    var deckMatchRateValues: [Float?] { decks.map(\.matchRateValue) }
+    /// The idle deck, which receives the next handoff, for tests and diagnostics.
+    var incomingDeck: Deck { decks[1 - activeIndex] }
     var deck: Deck { decks[activeIndex] }
     /// Which deck is playing the current song (the other one is fading out or idle).
     public var activeDeckIndex: Int { activeIndex }
@@ -817,7 +824,9 @@ public final class PlaybackController {
         // without touching the disk. Songs are far longer than reading one takes.
         guard readAhead.isReady(next.url) else {
             readAhead.load(next.url) { [weak self] in
-                guard let self, self.state != .stopped, self.enqueuedNext == nil, self.queue.nextForAutoAdvance == next else { return }
+                // Identity, not equality: analysis may have refreshed the item's metadata while the read ran.
+                guard let self, self.state != .stopped, self.enqueuedNext == nil,
+                      self.queue.nextForAutoAdvance?.hasSameIdentity(as: next) == true else { return }
                 self.enqueueNextForGapless()
             }
             return
@@ -1111,9 +1120,9 @@ public final class PlaybackController {
                 let length = min(desired, available)
                 // Even a quick handoff needs enough independent beats to establish drift.
                 let evidence = min(available, max(length, 8 * grid.secondsPerBar))
-                if length >= 0.5, current.verifiesDeparture(at: start, length: evidence, into: entry,
+                if length >= 0.5, let corrected = current.correctedDepartureRate(at: start, length: evidence, into: entry,
                         outgoingRate: currentDeckRate, incomingRate: Double(rate) * match) {
-                    launch(PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: relative,
+                    launch(PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: corrected / currentDeckRate,
                                              length: length, phaseAligned: true, phraseAligned: entry.phrase, requested: true), next: next)
                     return
                 }
@@ -1168,7 +1177,8 @@ public final class PlaybackController {
             return false
         }
         launch(plan, next: next)
-        return isMixing || pendingMixStart != nil
+        // An armed handoff counts as started: it owns the idle deck until it commits or aborts.
+        return isMixing || pendingMixStart != nil || armedMix != nil
     }
 
     /// Exact selected-bar planning for an explicit Next, independent of transport and decoder startup.
@@ -1188,15 +1198,18 @@ public final class PlaybackController {
                 let available = min(entry.durationLimit / relative, duration - start - 0.05)
                 let length = min(desired, available)
                 let evidence = min(available, max(length, 8 * grid.secondsPerBar))
-                if length >= 0.5, current.verifiesDeparture(at: start, length: evidence, into: entry,
+                if length >= 0.5, let corrected = current.correctedDepartureRate(at: start, length: evidence, into: entry,
                         outgoingRate: currentDeckRate, incomingRate: Double(rate) * match) {
-                    return PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: relative,
+                    return PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: corrected / currentDeckRate,
                                              length: length, phaseAligned: true, phraseAligned: entry.phrase,
                                              requested: true, oneShot: true)
                 }
             }
         }
-        return timedTransition(to: next, at: now, early: true, requested: true)
+        // Even a timed handoff is a one-shot request: it is not committed until the incoming deck renders.
+        var timed = timedTransition(to: next, at: now, early: true, requested: true)
+        timed.oneShot = true
+        return timed
     }
 
     private var manualLength: Double { crossfadeDuration > 0 ? crossfadeDuration : 30 }
@@ -1304,10 +1317,10 @@ public final class PlaybackController {
                 for step in 0...steps {
                     let start = candidate.start - Double(step) * stride
                     guard start >= 0, start >= earliest - 0.00001 else { break }
-                    if current.verifiesDeparture(at: start, length: length, into: entry,
+                    if let corrected = current.correctedDepartureRate(at: start, length: length, into: entry,
                                                  outgoingRate: currentDeckRate, incomingRate: relative * currentDeckRate) {
                         let onPhrase = abs(outgoing.phraseBoundary(atOrAfter: start - 0.00001) - start) < 0.00002
-                        return PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: relative,
+                        return PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: corrected / currentDeckRate,
                                                  length: length, phaseAligned: true, phraseAligned: entry.phrase && onPhrase)
                     }
                 }
@@ -1390,6 +1403,7 @@ public final class PlaybackController {
         let commit = { [weak self] (sourceHost: UInt64, audibleStart: Date) in
             guard let self else { return }
             self.armedMix = nil
+            self.armedItem = nil
             self.pendingMixStart = nil
             self.pendingTransition = nil
             self.pendingTarget = nil
@@ -1433,6 +1447,7 @@ public final class PlaybackController {
         }
         if scheduled {
             pendingMixStart = boundary
+            armedItem = next
             armedMix = Task {
                 let expectedRate = decoder.processingFormat.sampleRate
                 func graphReady() -> Bool {
@@ -1458,7 +1473,30 @@ public final class PlaybackController {
                 while !Task.isCancelled && incoming.player.firstRenderedHostTime == 0 && ContinuousClock.now < timeout {
                     try? await Task.sleep(for: .milliseconds(2))
                 }
-                if !Task.isCancelled { commit(launch, audibleStart) }
+                guard !Task.isCancelled else { return }
+                // A deck that never produced a frame must not take the queue: the outgoing song keeps playing.
+                if incoming.player.firstRenderedHostTime == 0 {
+                    handoffFailed(next, error: NSError(domain: "Groovelight", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "The incoming deck did not render any audio."]))
+                } else {
+                    commit(launch, audibleStart)
+                }
+            }
+        } else if oneShot {
+            // A one-shot handoff is not committed until the incoming deck really produces a frame.
+            armedItem = next
+            armedMix = Task {
+                let deadline = ContinuousClock.now + .milliseconds(500)
+                while !Task.isCancelled && incoming.player.firstRenderedHostTime == 0 && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+                guard !Task.isCancelled else { return }
+                if incoming.player.firstRenderedHostTime == 0 {
+                    handoffFailed(next, error: NSError(domain: "Groovelight", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "The incoming deck did not render any audio."]))
+                } else {
+                    commit(0, .now)
+                }
             }
         } else {
             commit(0, .now)
@@ -1549,6 +1587,7 @@ public final class PlaybackController {
         pendingMixStart = nil
         pendingTransition = nil
         pendingTarget = nil
+        armedItem = nil
         if let armedMix {
             armedMix.cancel()
             self.armedMix = nil
@@ -1649,6 +1688,12 @@ public final class PlaybackController {
     private func applyBitPerfect(wasOn: Bool) {
         let waitingToStart = rateChange != nil
         cancelRateChange()
+        if bitPerfect {
+            // Bit-perfect output bypasses tempo matching, so an easing return to the song's own tempo must not
+            // keep pitching a deck underneath it.
+            cancelTempoReturn()
+            for deck in decks { deck.setMatchRate(nil) }
+        }
         applyEqualizer()
         for deck in decks {
             deck.setRate(bitPerfect ? 1 : rate)
@@ -1860,6 +1905,11 @@ public final class PlaybackController {
     }
 
     func engineError(deck source: Deck, _ error: Error) {
+        // A failure on the idle deck aborts the handoff that was waiting for it, in place.
+        if source !== deck, !isMixing, let next = armedItem ?? pendingTarget ?? pendingRequestedMix {
+            handoffFailed(next, error: error)
+            return
+        }
         guard source === deck, state != .stopped else { return }
         if source.player.playbackState == .stopped, let current = queue.current {
             pendingStartTime = currentTime

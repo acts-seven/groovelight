@@ -549,6 +549,10 @@ public final class PlaybackController {
     /// output failure when no default exists or Core Audio rejects the change.
     @discardableResult
     public func selectOutputDevice(_ device: OutputDevice?) -> Bool {
+        guard !bitPerfect else {
+            lastError = "Turn off bit-perfect to change output."
+            return false
+        }
         guard let destination = device ?? OutputDevice.systemDefault else {
             let message = "Couldn’t select an output device because macOS has no default output."
             lastError = message

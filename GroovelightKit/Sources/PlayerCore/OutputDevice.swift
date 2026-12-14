@@ -12,6 +12,14 @@ public struct OutputDevice: Sendable, Equatable {
         self.id = id
     }
 
+    /// Stable across launches: the Core Audio device UID, with the numeric object ID as a fallback.
+    public var identity: String {
+        var uid: Unmanaged<CFString>?
+        guard Self.getProperty(id, kAudioDevicePropertyDeviceUID, &uid), let uid else { return String(id) }
+        let value = uid.takeRetainedValue() as String
+        return value.isEmpty ? String(id) : value
+    }
+
     /// The device macOS plays sounds through by default.
     public static var systemDefault: OutputDevice? {
         var id = AudioObjectID(kAudioObjectUnknown)
@@ -45,6 +53,24 @@ public struct OutputDevice: Sendable, Equatable {
     public static func resolve(named name: String?) -> OutputDevice? {
         guard let name, !name.isEmpty else { return systemDefault }
         return outputs.first(where: { $0.name == name }) ?? systemDefault
+    }
+
+    /// The exact stable identity when it is connected; otherwise the system default. Matching is case-sensitive.
+    public static func resolve(identity: String?) -> OutputDevice? {
+        guard let identity, !identity.isEmpty else { return systemDefault }
+        return outputs.first(where: { $0.identity == identity }) ?? systemDefault
+    }
+
+    /// A non-empty label, disambiguated by identity when multiple outputs share the same name (including no name).
+    public static func label(name: String?, identity: String, occurrenceCount: Int) -> String {
+        let base: String
+        if let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            base = trimmed
+        } else {
+            base = "Unnamed Output"
+        }
+        guard occurrenceCount > 1 else { return base }
+        return "\(base) (\(identity))"
     }
 
     public var name: String? {

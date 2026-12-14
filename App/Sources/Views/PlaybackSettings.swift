@@ -43,15 +43,23 @@ struct PlaybackSettings: View {
 
             Section {
                 Picker("Output device", selection: Binding(
-                    get: { model.outputSelectionName },
-                    set: { model.selectOutputDevice(named: $0.isEmpty ? nil : $0) }
+                    get: { model.outputSelectionIdentity },
+                    set: { model.selectOutputDevice(identity: $0.isEmpty ? nil : $0) }
                 )) {
                     Text("System Default").tag("")
                     ForEach(model.availableOutputDevices, id: \.id) { device in
-                        Text(device.name ?? "Output device").tag(device.name ?? "")
+                        Text(model.outputDeviceLabel(device)).tag(device.identity)
                     }
                 }
                 .pickerStyle(.menu)
+                .disabled(bitPerfect)
+                if bitPerfect {
+                    Text("Turn off bit-perfect to change output.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button("Refresh Outputs") { model.refreshOutputDevices() }
+                    .controlSize(.small)
                 OutputStatusRow()
             } header: {
                 Text("Output")

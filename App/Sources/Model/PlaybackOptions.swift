@@ -14,7 +14,10 @@ enum PlaybackPrefs {
     static let bitPerfect = "player.bitPerfect"
     static let exclusive = "player.exclusive"
     static let readAhead = "player.readAhead"
+    /// Legacy name-based key, read only when the identity key has never been written.
     static let outputDevice = "player.outputDevice"
+    static let outputDeviceIdentity = "player.outputDeviceIdentity"
+    /// Legacy initial value, migrated to a Core Audio identity on first launch.
     static let initialOutputDevice = "Model 12"
 
     static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
@@ -26,21 +29,34 @@ enum PlaybackPrefs {
                                      outputDevice: initialOutputDevice])
     }
 
-    /// The saved output name. An explicit empty string means System Default and overrides the registered Model 12.
-    static func selectedOutputDeviceName(in defaults: UserDefaults = .standard) -> String? {
-        let stored = defaults.string(forKey: outputDevice)
+    /// The saved stable identity. An explicit empty string means System Default.
+    static func selectedOutputDeviceIdentity(in defaults: UserDefaults = .standard) -> String? {
+        let stored = defaults.string(forKey: outputDeviceIdentity)
         return stored?.isEmpty == false ? stored : nil
     }
 
-    static func saveOutputDeviceName(_ name: String?, to defaults: UserDefaults = .standard) {
-        defaults.set(name ?? "", forKey: outputDevice)
+    static func saveOutputDeviceIdentity(_ identity: String?, to defaults: UserDefaults = .standard) {
+        defaults.set(identity ?? "", forKey: outputDeviceIdentity)
     }
+
+    #if os(macOS)
+    /// Moves the previous name-based preference to a stable identity once. Missing legacy names become System Default;
+    /// an already-written identity is preserved even while that device is disconnected.
+    static func migrateOutputDevicePreference(in defaults: UserDefaults = .standard,
+                                              outputs: [OutputDevice] = OutputDevice.outputs) {
+        guard defaults.object(forKey: outputDeviceIdentity) == nil else { return }
+        let legacyName = defaults.string(forKey: outputDevice) ?? initialOutputDevice
+        let identity = outputs.first(where: { $0.name == legacyName })?.identity ?? ""
+        defaults.set(identity, forKey: outputDeviceIdentity)
+    }
+    #endif
 
     /// Puts the saved preferences on the player.
     @MainActor static func apply(to player: PlaybackController, defaults: UserDefaults = .standard) {
         #if os(macOS)
-        // Output first: bit-perfect captures the selected device's rate and volume when it is enabled below.
-        let outputReady = player.selectOutputDevice(OutputDevice.resolve(named: selectedOutputDeviceName(in: defaults)))
+        // Migrate and select output first: bit-perfect captures the selected device's rate and volume below.
+        migrateOutputDevicePreference(in: defaults)
+        let outputReady = player.selectOutputDevice(OutputDevice.resolve(identity: selectedOutputDeviceIdentity(in: defaults)))
         #else
         let outputReady = true
         #endif

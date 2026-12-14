@@ -44,9 +44,9 @@ struct DashboardOutputCard: View {
                 }
                 LabeledContent("Output device") {
                     Menu {
-                        Button("System Default") { model.selectOutputDevice(named: nil) }
+                        Button("System Default") { model.selectOutputDevice(identity: nil) }
                         ForEach(model.availableOutputDevices, id: \.id) { device in
-                            Button(device.name ?? "Output device") { model.selectOutputDevice(named: device.name) }
+                            Button(model.outputDeviceLabel(device)) { model.selectOutputDevice(identity: device.identity) }
                         }
                     } label: {
                         Label(model.outputSelectionLabel, systemImage: "speaker.wave.2")
@@ -55,8 +55,15 @@ struct DashboardOutputCard: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("Choose where nu-music plays")
+                    .disabled(player.bitPerfect)
+                    .help(player.bitPerfect ? "Turn off bit-perfect to change output" : "Choose where nu-music plays")
                     .accessibilityLabel("Output device")
+                    .accessibilityValue(model.outputSelectionLabel)
+                }
+                if player.bitPerfect {
+                    Text("Turn off bit-perfect to change output.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 18) {
                     Toggle("Bit-perfect", isOn: Binding(get: { player.bitPerfect }, set: { model.setBitPerfect($0) }))

@@ -1159,11 +1159,12 @@ import CoreAudio
 @MainActor
 @Suite(.serialized)
 struct OutputDeviceTests {
-    @Test func enumeratesNamedCoreAudioOutputs() throws {
+    @Test func enumeratesCoreAudioOutputsWithUniqueNonEmptyIdentities() throws {
         let outputs = OutputDevice.outputs
         try #require(!outputs.isEmpty, "This Mac must expose at least one Core Audio output.")
         #expect(Set(outputs.map(\.id)).count == outputs.count)
-        #expect(outputs.allSatisfy { $0.name?.isEmpty == false })
+        #expect(outputs.allSatisfy { !$0.identity.isEmpty })
+        #expect(Set(outputs.map(\.identity)).count == outputs.count)
         #expect(outputs.contains { $0.id == OutputDevice.systemDefault?.id })
         #expect(Set(outputs.map(\.id)) == Set(coreAudioOutputIDs()))
     }
@@ -1191,10 +1192,41 @@ struct OutputDeviceTests {
         }
     }
 
-    @Test func resolvesTheExactPreferredNameWhenPresent() throws {
-        let preferred = try #require(OutputDevice.outputs.first)
-        #expect(OutputDevice.resolve(named: preferred.name) == preferred)
-        #expect(OutputDevice.resolve(named: preferred.name?.lowercased()) == OutputDevice.systemDefault)
+    @Test func resolvesNamesCaseSensitively() throws {
+        let outputs = OutputDevice.outputs
+        let preferred = try #require(outputs.first {
+            guard let name = $0.name, !name.isEmpty else { return false }
+            return name.lowercased() != name
+        })
+        let exactName = try #require(preferred.name)
+        let lowerName = exactName.lowercased()
+        let lowerMatch = outputs.first(where: { $0.name == lowerName }) ?? OutputDevice.systemDefault
+        #expect(OutputDevice.resolve(named: exactName) == preferred)
+        #expect(OutputDevice.resolve(named: lowerName) == lowerMatch)
+    }
+
+    @Test func resolvesIdentitiesCaseSensitively() throws {
+        let outputs = OutputDevice.outputs
+        let preferred = try #require(outputs.first { $0.identity.lowercased() != $0.identity })
+        let lowerIdentity = preferred.identity.lowercased()
+        let lowerMatch = outputs.first(where: { $0.identity == lowerIdentity }) ?? OutputDevice.systemDefault
+        #expect(OutputDevice.resolve(identity: preferred.identity) == preferred)
+        #expect(OutputDevice.resolve(identity: lowerIdentity) == lowerMatch)
+        #expect(OutputDevice.resolve(identity: nil) == OutputDevice.systemDefault)
+    }
+
+    @Test func identityFallsBackToTheNumericObjectID() {
+        let device = OutputDevice(id: UInt32.max)
+        #expect(device.identity == String(UInt32.max))
+        #expect(!device.identity.isEmpty)
+    }
+
+    @Test func labelsDisambiguateDuplicateNamesAndNameUnnamedOutputs() {
+        #expect(OutputDevice.label(name: "Speaker", identity: "uid-a", occurrenceCount: 1) == "Speaker")
+        #expect(OutputDevice.label(name: "Speaker", identity: "uid-a", occurrenceCount: 2) == "Speaker (uid-a)")
+        #expect(OutputDevice.label(name: nil, identity: "uid-b", occurrenceCount: 1) == "Unnamed Output")
+        #expect(OutputDevice.label(name: "", identity: "uid-b", occurrenceCount: 1) == "Unnamed Output")
+        #expect(OutputDevice.label(name: nil, identity: "uid-b", occurrenceCount: 2) == "Unnamed Output (uid-b)")
     }
 
     @Test(.enabled(if: OutputDevice.outputs.contains { $0.name == "Model 12" }))
@@ -1207,6 +1239,8 @@ struct OutputDeviceTests {
         let missing = "nu-music missing output \(UUID().uuidString)"
         #expect(OutputDevice.resolve(named: missing) == OutputDevice.systemDefault)
         #expect(OutputDevice.resolve(named: nil) == OutputDevice.systemDefault)
+        #expect(OutputDevice.resolve(identity: missing) == OutputDevice.systemDefault)
+        #expect(OutputDevice.resolve(identity: nil) == OutputDevice.systemDefault)
     }
 
     @Test(.enabled(if: OutputDevice.outputs.count >= 2))
@@ -1229,6 +1263,28 @@ struct OutputDeviceTests {
         let defaultID = try #require(systemDefaultID)
         #expect(player.outputDeviceIDs == [defaultID, defaultID])
         #expect(OutputDevice.systemDefault?.id == systemDefaultID)
+    }
+
+    @Test(.enabled(if: OutputDevice.outputs.count >= 2))
+    func bitPerfectRejectsOutputChangesUntilTurnedOff() throws {
+        let outputs = OutputDevice.outputs
+        let first = try #require(outputs.first)
+        let second = try #require(outputs.first { $0.id != first.id })
+        let player = PlaybackController()
+        try player.routeOutput(to: first)
+        defer {
+            player.bitPerfect = false
+            player.releaseOutputDevice()
+        }
+
+        player.bitPerfect = true
+        #expect(!player.selectOutputDevice(second))
+        #expect(player.outputDeviceIDs == [first.id, first.id])
+        #expect(player.lastError?.contains("Turn off bit-perfect") == true)
+
+        player.bitPerfect = false
+        #expect(player.selectOutputDevice(second))
+        #expect(player.outputDeviceIDs == [second.id, second.id])
     }
 }
 

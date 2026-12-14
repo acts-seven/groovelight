@@ -43,15 +43,29 @@ final class AppModel {
     #if os(macOS)
     /// Every selectable Core Audio output, including software outputs such as BlackHole.
     private(set) var availableOutputDevices: [OutputDevice] = []
-    /// The persisted preference. Nil means System Default; an unavailable name resolves to the system default.
-    private(set) var selectedOutputDeviceName: String?
+    /// The persisted stable identity. Nil means System Default; an absent identity resolves to the system default.
+    private(set) var selectedOutputDeviceIdentity: String?
     /// The Picker/Menu value: empty means System Default, including when the saved device is absent.
-    var outputSelectionName: String {
-        guard let selectedOutputDeviceName,
-              availableOutputDevices.contains(where: { $0.name == selectedOutputDeviceName }) else { return "" }
-        return selectedOutputDeviceName
+    var outputSelectionIdentity: String {
+        guard let selectedOutputDeviceIdentity,
+              availableOutputDevices.contains(where: { $0.identity == selectedOutputDeviceIdentity }) else { return "" }
+        return selectedOutputDeviceIdentity
     }
-    var outputSelectionLabel: String { outputSelectionName.isEmpty ? "System Default" : outputSelectionName }
+    var outputSelectionLabel: String {
+        guard !outputSelectionIdentity.isEmpty,
+              let device = availableOutputDevices.first(where: { $0.identity == outputSelectionIdentity }) else {
+            return "System Default"
+        }
+        return outputDeviceLabel(device)
+    }
+
+    func outputDeviceLabel(_ device: OutputDevice) -> String {
+        let base = OutputDevice.label(name: device.name, identity: device.identity, occurrenceCount: 1)
+        let occurrences = availableOutputDevices.filter {
+            OutputDevice.label(name: $0.name, identity: $0.identity, occurrenceCount: 1) == base
+        }.count
+        return OutputDevice.label(name: device.name, identity: device.identity, occurrenceCount: occurrences)
+    }
     #endif
     /// The user's cassettes for Now Playing's cassette skin.
     let cassettes = CassetteStore(folder: CassetteStore.defaultFolder())
@@ -288,7 +302,7 @@ final class AppModel {
         // PlaybackPrefs.apply already selected the stored output before bit-perfect captured it. Only load the UI list
         // here; routing again after bit-perfect would be too late and is unnecessary.
         availableOutputDevices = OutputDevice.outputs
-        selectedOutputDeviceName = PlaybackPrefs.selectedOutputDeviceName()
+        selectedOutputDeviceIdentity = PlaybackPrefs.selectedOutputDeviceIdentity()
         #endif
         // After launch: SwiftUI can create this model before AppKit's application exists (`NSApp` is nil then).
         NotificationCenter.default.addObserver(forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: .main) { _ in
@@ -618,14 +632,16 @@ final class AppModel {
     /// Re-enumerates connected outputs and applies the saved choice (or the system-default fallback).
     func refreshOutputDevices() {
         availableOutputDevices = OutputDevice.outputs
-        player.selectOutputDevice(OutputDevice.resolve(named: selectedOutputDeviceName))
+        guard !player.bitPerfect else { return }
+        player.selectOutputDevice(OutputDevice.resolve(identity: selectedOutputDeviceIdentity))
     }
 
-    /// Selects any connected output, or System Default when nil, and remembers the choice.
-    func selectOutputDevice(named name: String?) {
-        guard player.selectOutputDevice(OutputDevice.resolve(named: name)) else { return }
-        selectedOutputDeviceName = name
-        PlaybackPrefs.saveOutputDeviceName(name)
+    /// Selects any connected output, or System Default when nil, and remembers its stable identity.
+    func selectOutputDevice(identity: String?) {
+        guard !player.bitPerfect else { return }
+        guard player.selectOutputDevice(OutputDevice.resolve(identity: identity)) else { return }
+        selectedOutputDeviceIdentity = identity
+        PlaybackPrefs.saveOutputDeviceIdentity(identity)
     }
     #endif
 

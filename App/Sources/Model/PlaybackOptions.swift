@@ -11,6 +11,7 @@ enum PlaybackPrefs {
     static let cueAtFirstKick = "player.cueAtFirstKick"
     static let normalization = "player.normalization"
     static let rate = "player.rate"
+    static let transitionBars = "player.transitionBars"
     static let bitPerfect = "player.bitPerfect"
     static let exclusive = "player.exclusive"
     static let readAhead = "player.readAhead"
@@ -25,7 +26,7 @@ enum PlaybackPrefs {
     static func register(in defaults: UserDefaults = .standard) {
         defaults.register(defaults: [autoMix: false, tempoAnalysis: true, cueAtFirstKick: true,
                                      normalization: VolumeNormalization.off.rawValue, rate: 1.0,
-                                     bitPerfect: false, exclusive: false, readAhead: false,
+                                     transitionBars: 8, bitPerfect: false, exclusive: false, readAhead: false,
                                      outputDevice: initialOutputDevice])
     }
 
@@ -57,10 +58,12 @@ enum PlaybackPrefs {
         // Migrate and select output first: bit-perfect captures the selected device's rate and volume below.
         migrateOutputDevicePreference(in: defaults)
         let outputReady = player.selectOutputDevice(OutputDevice.resolve(identity: selectedOutputDeviceIdentity(in: defaults)))
+        player.oneShotNextEnabled = true
         #else
         let outputReady = true
         #endif
-        // Ignore old fade, phrase and filter settings. Normal playback always uses gapless handoff.
+        // Ignore old fade, phrase and filter settings. Natural playback uses gapless handoff; explicit Next is one-shot.
+        player.nextTransitionBars = defaults.integer(forKey: transitionBars)
         let wantsBitPerfect = outputReady && defaults.bool(forKey: bitPerfect)
         if wantsBitPerfect { player.isAutomixing = false }
         player.bitPerfect = wantsBitPerfect

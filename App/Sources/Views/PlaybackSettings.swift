@@ -10,6 +10,7 @@ struct PlaybackSettings: View {
     @AppStorage(PlaybackPrefs.cueAtFirstKick) private var cueAtFirstKick = true
     @AppStorage(PlaybackPrefs.normalization) private var normalization = VolumeNormalization.off
     @AppStorage(PlaybackPrefs.rate) private var rate = 1.0
+    @AppStorage(PlaybackPrefs.transitionBars) private var transitionBars = 8
     @AppStorage(PlaybackPrefs.exclusive) private var exclusive = false
     @AppStorage(PlaybackPrefs.readAhead) private var readAhead = false
     @AppStorage(NowPlayingSkin.tapeCueStorageKey) private var tapeCue = true
@@ -99,10 +100,19 @@ struct PlaybackSettings: View {
                     get: { model.player.isAutomixing },
                     set: model.setAutoMix
                 ))
+                Picker("Next transition length", selection: $transitionBars) {
+                    ForEach(PlaybackController.supportedTransitionBars, id: \.self) { bars in
+                        Text("\(bars) bars · ~\(bars * 2) s").tag(bars)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Next transition length")
+                .accessibilityValue("\(transitionBars) bars, approximately \(transitionBars * 2) seconds at 120 BPM")
+                .help("The one-shot Next mix length when Auto Mix is off. Seconds are approximate at 120 BPM.")
             } header: {
                 Text("Up Next")
             } footer: {
-                Text("Auto Mix chooses when to bring in each song and matches the beats when it can. Use Next to mix sooner. Turning on Auto Mix switches off bit-perfect playback.")
+                Text("Next transition length controls a one-shot Next mix when Auto Mix is off. Auto Mix keeps its own phrase-aligned natural handoff and four-bar early Next behavior; Mix This Next turns on Auto Mix. A Next mix turns bit-perfect off and leaves it off.")
                     .foregroundStyle(.secondary)
             }
 
@@ -225,6 +235,7 @@ struct PlaybackSettings: View {
             model.loudness.setEnabled(normalization != .off)
         }
         .onChange(of: rate) { model.player.rate = Float(rate) }
+        .onChange(of: transitionBars) { model.player.nextTransitionBars = transitionBars }
         .onChange(of: exclusive) { model.player.exclusiveAccess = exclusive }
         .onChange(of: readAhead) { ReadAhead.shared.isEnabled = readAhead }
     }

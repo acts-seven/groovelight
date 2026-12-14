@@ -209,15 +209,29 @@ public final class PlaybackController {
         return canMix(to: next)
     }
 
-    /// Bars in one mix phrase (8, 16 or 32): a beat-matched mix overlaps exactly this many bars, so the
-    /// incoming song's first beat lands on the first bar of the outgoing song's last phrase.
+    /// The transition lengths an explicit Next mix may use. This is the single source of truth for the app picker.
+    public static let supportedTransitionBars = [8, 12, 16, 24]
+
+    /// Bars in one natural Auto Mix phrase. Explicit Next uses nextTransitionBars instead.
     public var mixPhraseBars: Int = 16
+    /// macOS enables one-shot Next mixes; shared-controller and iOS callers keep the legacy hard skip.
+    public var oneShotNextEnabled = false
+    /// Length of an explicit Next mix when Auto Mix is off. Unsupported values snap to the nearest supported length.
+    public var nextTransitionBars: Int = 8 {
+        didSet {
+            let normalized = Self.supportedTransitionBars.min { abs($0 - nextTransitionBars) < abs($1 - nextTransitionBars) } ?? 8
+            if normalized != nextTransitionBars { nextTransitionBars = normalized }
+        }
+    }
     /// Start a song (and bring one into a mix) on its first kick, rather than in whatever intro comes before it.
     public var cueAtFirstKick = true
     /// The next bar reserved by Next or the scheduled natural departure.
     public private(set) var pendingMixStart: TimeInterval?
     /// A future launch on the idle deck. Editing the queue cancels the launch.
     @ObservationIgnored private var armedMix: Task<Void, Never>?
+    /// An explicit Next waiting for bit-perfect's device-rate restore before it may touch the idle deck.
+    @ObservationIgnored private var pendingRequestedMix: PlayableItem?
+    @ObservationIgnored private var requestedMixWait: Task<Void, Never>?
     // Let the idle engine negotiate its source sample rate and render silence
     // before the cue, even when the main actor misses a ticker interval.
     private static let prepareLead: TimeInterval = 1.5
@@ -302,6 +316,8 @@ public final class PlaybackController {
     /// Name of the current output device ("MacBook Pro Speakers", a DAC, ...).
     public var outputDeviceName: String? { device?.name }
 
+    /// Called only by the explicit one-shot Next path, before it prepares the incoming deck.
+    @ObservationIgnored public var onWillStartMix: (() -> Void)?
     /// Called when an item starts playing (manual start or gapless transition).
     @ObservationIgnored public var onItemStarted: ((PlayableItem) -> Void)?
     /// Called when an item stops being current, with the seconds actually listened to.
@@ -340,6 +356,8 @@ public final class PlaybackController {
     @ObservationIgnored private var fadeLength: TimeInterval = 0
     /// Whether the running mix brought the incoming song in at a matched speed (so it eases back afterwards).
     @ObservationIgnored private var matchedTempo = false
+    /// A one-shot Next owns tempo recovery even though Auto Mix stays off.
+    @ObservationIgnored private var returnsToSongTempo = false
     /// Eases the pitch fader of the song that came in back to its own tempo.
     @ObservationIgnored private var tempoReturn: Task<Void, Never>?
     @ObservationIgnored private var failedHandoff: (current: Int64, next: Int64)?
@@ -356,6 +374,8 @@ public final class PlaybackController {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     /// The item we already handed to the engine for gapless playback.
     @ObservationIgnored private var enqueuedNext: PlayableItem?
+    /// A requested mix owns the handoff: no stale decoder may crossfade into it or play underneath it.
+    @ObservationIgnored private var suppressGaplessEnqueue = false
     /// Decoders of the current and enqueued items. The engine reports transitions by decoder: tracks of one CUE sheet
     /// share a file, so URLs cannot tell them apart.
     @ObservationIgnored private var currentDecoder: ObjectIdentifier?
@@ -480,6 +500,8 @@ public final class PlaybackController {
             mixNextNow()
             // A mix that is waiting for the phrase boundary counts as started: the ticker finishes the job.
             if fade != nil || pendingMixStart != nil { return }
+        } else if oneShotNextEnabled, queue.nextForSkip != nil, requestNextMix() {
+            return
         }
         pendingMixStart = nil
         finishCurrentForReporting()
@@ -529,14 +551,20 @@ public final class PlaybackController {
 
     /// Apply a measured or edited grid to queued copies without interrupting the decoder.
     public func updateAnalysis(from item: PlayableItem) {
-        let replan = pendingTransition?.requested == true &&
+        let oneShotReplan = (pendingTransition?.oneShot == true || pendingRequestedMix != nil) &&
+            (queue.current?.id == item.id || pendingTarget?.id == item.id || pendingRequestedMix?.id == item.id)
+        let legacyReplan = pendingTransition?.requested == true && pendingTransition?.oneShot != true &&
             (queue.current?.id == item.id || pendingTarget?.id == item.id)
-        if pendingTarget?.id == item.id || (pendingMixStart != nil && queue.current?.id == item.id) {
+        if pendingTarget?.id == item.id || (pendingMixStart != nil && queue.current?.id == item.id) || pendingRequestedMix?.id == item.id {
             cancelArmedMix()
         }
         queue.updateMetadata(item)
         if enqueuedNext?.id == item.id { enqueuedNext = item }
-        if replan { mixNextNow() }
+        if oneShotReplan {
+            _ = requestNextMix()
+        } else if legacyReplan {
+            mixNextNow()
+        }
     }
 
     #if os(macOS)
@@ -563,9 +591,12 @@ public final class PlaybackController {
             updateOutputStatus()
             return true
         }
+        let requestedMixWasActive = suppressGaplessEnqueue
+        if requestedMixWasActive { completeFade() }
         do {
             try routeOutput(to: destination)
             updateOutputStatus()
+            if requestedMixWasActive { refreshEnqueuedNext(force: true) }
             return true
         } catch {
             let message = "Couldn’t route playback to \(destination.name ?? "the selected output device"). \(error.localizedDescription)"
@@ -627,6 +658,16 @@ public final class PlaybackController {
         rateChange = nil
     }
 
+    private func clearRequestedMixState(resumeGapless: Bool = false) {
+        let wasSuppressed = suppressGaplessEnqueue
+        pendingRequestedMix = nil
+        requestedMixWait?.cancel()
+        requestedMixWait = nil
+        suppressGaplessEnqueue = false
+        returnsToSongTempo = false
+        if resumeGapless, wasSuppressed { enqueueNextForGapless() }
+    }
+
     @discardableResult
     func scheduleDeviceChange(_ operation: @escaping @MainActor () async -> Bool) -> Task<Bool, Never> {
         deviceChangeID &+= 1
@@ -643,6 +684,8 @@ public final class PlaybackController {
     }
 
     private func suspendForDevice(_ item: PlayableItem) {
+        cancelArmedMix()
+        clearRequestedMixState()
         ticker?.cancel()
         state = .stopped
         currentDecoder = nil
@@ -655,6 +698,8 @@ public final class PlaybackController {
 
     private func startCurrent() {
         cancelTempoReturn()
+        cancelArmedMix()
+        clearRequestedMixState()
         failedHandoff = nil
         cancelRateChange()
         lastError = nil
@@ -761,7 +806,9 @@ public final class PlaybackController {
         listenedSeconds = 0
     }
 
-    private func enqueueNextForGapless() {
+    func enqueueNextForGapless() {
+        // A requested mix owns both decks until it finishes. ReadAhead callbacks can arrive after the request.
+        guard !suppressGaplessEnqueue, enqueuedNext == nil else { return }
         // Only the songs playing and next stay read into memory (see ReadAhead).
         let readAhead = ReadAhead.shared
         readAhead.keep(Set([queue.current?.url, queue.nextForAutoAdvance?.url].compactMap { $0 }))
@@ -926,23 +973,26 @@ public final class PlaybackController {
     var deckMatchRates: [Float] { decks.map { $0.matchRate } }
     /// Which deck is playing, for tests.
     var currentDeckIndex: Int { activeIndex }
+    /// Gapless handoff state, for regression tests and diagnostics.
+    var hasEnqueuedNext: Bool { enqueuedNext != nil }
+    var enqueuedNextItem: PlayableItem? { enqueuedNext }
+    var isGaplessEnqueueSuppressed: Bool { suppressGaplessEnqueue }
 
     /// A handoff shares the audible deck clock, including any ongoing tempo recovery.
     private var effectiveTempo: Double { (queue.current?.bpm ?? 0) * currentDeckRate }
 
     /// The speed the next song must play at to sit on the current tempo, or nil when it cannot be matched within
     /// the stretch limit (then it plays at its own speed and the set takes its tempo from it).
-    private func matchRate(for next: PlayableItem) -> Double? {
-        guard !bitPerfect, beatmatchEnabled,
+    private func matchRate(for next: PlayableItem, requested: Bool = false) -> Double? {
+        guard !bitPerfect, requested || beatmatchEnabled,
               next.gridLocked == true || (next.gridStability != "drifting" && next.gridStability != "insufficient"),
               let incoming = next.bpm, incoming.isFinite, incoming > 0 else { return nil }
-        if isAutomixing, queue.current?.usesBarGrid != true || !next.usesBarGrid { return nil }
+        if requested || isAutomixing, queue.current?.usesBarGrid != true || !next.usesBarGrid { return nil }
         let outgoing = effectiveTempo
         guard outgoing > 0 else { return nil }
         let targetAtBaseRate = outgoing / Double(rate)
-        // A half-time track can be appropriate for the queue, but its numbered bars
-        // will not run together for a phrase-length overlap at the unchanged rate.
-        let sourceBPM = isAutomixing ? incoming : MixPlanner.octaveAdjusted(incoming, nearest: targetAtBaseRate)
+        // Explicit Next never guesses an octave: both numbered bar grids must describe the same clock.
+        let sourceBPM = requested ? incoming : (isAutomixing ? incoming : MixPlanner.octaveAdjusted(incoming, nearest: targetAtBaseRate))
         let raw = targetAtBaseRate / sourceBPM
         guard raw >= 1 - MixPlanner.maxStretch, raw <= 1 + MixPlanner.maxStretch else { return nil }
         return raw
@@ -981,7 +1031,7 @@ public final class PlaybackController {
             deck.setFadeFilters(lowPass: nil, highPass: cutoffs.incomingHighPass)
         }
         applyVolumes()
-        if abs(clamped - (activeIndex == 0 ? 0 : 1)) < 0.001 { completeFade() }
+        if abs(clamped - (activeIndex == 0 ? 0 : 1)) < 0.001 { completeFade(resumeGapless: true) }
     }
 
     /// Starts the next song on the other deck, beat-matched, and leaves the blend to the crossfader.
@@ -1005,11 +1055,11 @@ public final class PlaybackController {
     }
 
     /// Whether two songs can be mixed at all (the explicit Mix command does not need crossfade enabled).
-    private func canMix(to next: PlayableItem) -> Bool {
+    private func canMix(to next: PlayableItem, requested: Bool = false) -> Bool {
         guard !bitPerfect, let current = queue.current, next != current else { return false }
         if let failedHandoff, failedHandoff == (current.id, next.id) { return false }
-        // Explicit Auto Mix queues include consecutive songs on the same album.
-        if crossfadeSkipsSameAlbum, !isAutomixing, let album = current.albumKey, album == next.albumKey { return false }
+        // Natural handoffs keep the same-album gapless rule; an explicit Next may mix those tracks.
+        if crossfadeSkipsSameAlbum, !isAutomixing, !requested, let album = current.albumKey, album == next.albumKey { return false }
         return true
     }
 
@@ -1027,8 +1077,8 @@ public final class PlaybackController {
         (isAutomixing || cueAtFirstKick) ? validKick(for: item) ?? 0 : 0
     }
 
-    private func verifiedEntry(for next: PlayableItem, preferPhrase: Bool, match: Double?) -> PlayableItem.MixOpening? {
-        guard let match, let current = queue.current, current.verifiesTrackTiming, next.usesBarGrid,
+    private func verifiedEntry(for next: PlayableItem, preferPhrase: Bool, match: Double?, requested: Bool = false) -> PlayableItem.MixOpening? {
+        guard let match, let current = queue.current, (requested || current.verifiesTrackTiming), next.usesBarGrid,
               let outgoing = current.measuredGrid, let incoming = next.measuredGrid,
               outgoing.beatsPerBar == incoming.beatsPerBar else { return nil }
         // Octave compatibility alone cannot establish a shared bar clock.
@@ -1072,6 +1122,83 @@ public final class PlaybackController {
         launch(timedTransition(to: next, at: now, early: true), next: next)
     }
 
+    /// A one-shot Next request. Auto Mix and the public legacy Mix command never come through here.
+    @discardableResult
+    private func requestNextMix() -> Bool {
+        if deferUntilRestored({ _ = $0.requestNextMix() }) { return false }
+        guard state == .playing, fade == nil, pendingMixStart == nil, !stopsAfterCurrentItem,
+              let next = queue.nextForSkip, duration - currentTime > 1 else { return false }
+        onWillStartMix?()
+        // The callback may disable bit-perfect and schedule a device-rate restore. Re-check after it runs.
+        guard state == .playing, fade == nil, queue.nextForSkip == next,
+              canMix(to: next, requested: true), duration - currentTime > 1 else { return false }
+        suppressGaplessEnqueue = true
+        player.clearQueue()
+        enqueuedNext = nil
+        enqueuedDecoder = nil
+        pendingRequestedMix = next
+        if let deviceChange {
+            requestedMixWait?.cancel()
+            requestedMixWait = Task { [weak self] in
+                _ = await deviceChange.value
+                guard let self, !Task.isCancelled, self.pendingRequestedMix?.id == next.id else { return }
+                self.requestedMixWait = nil
+                self.pendingRequestedMix = nil
+                guard let latest = self.queue.nextForSkip, latest.id == next.id else {
+                    self.clearRequestedMixState(resumeGapless: true)
+                    return
+                }
+                _ = self.startRequestedMix(for: latest)
+            }
+            return true
+        }
+        pendingRequestedMix = nil
+        return startRequestedMix(for: next)
+    }
+
+    private func startRequestedMix(for next: PlayableItem) -> Bool {
+        guard state == .playing, fade == nil, armedMix == nil, pendingMixStart == nil,
+              queue.nextForSkip == next, canMix(to: next, requested: true) else {
+            clearRequestedMixState(resumeGapless: true)
+            return false
+        }
+        let plan = plannedNextTransition(to: next, at: estimatedTime(at: .now))
+        guard plan.length > 0 else {
+            clearRequestedMixState(resumeGapless: true)
+            return false
+        }
+        launch(plan, next: next)
+        return isMixing || pendingMixStart != nil
+    }
+
+    /// Exact selected-bar planning for an explicit Next, independent of transport and decoder startup.
+    func plannedNextTransition(to next: PlayableItem, at time: TimeInterval) -> PlannedTransition {
+        let now = max(0, time)
+        let match = matchRate(for: next, requested: true)
+        if let match, let current = queue.current, let grid = current.measuredGrid {
+            let earliest = now + 0.45 * currentDeckRate
+            let bar = grid.barBoundary(atOrAfter: earliest)
+            let phrase = grid.phraseBoundary(atOrAfter: earliest)
+            // Next stays responsive: wait for a phrase only when it is at most one bar away.
+            let preferPhrase = phrase <= bar + grid.secondsPerBar + 0.00002
+            if let entry = verifiedEntry(for: next, preferPhrase: preferPhrase, match: match, requested: true) {
+                let start = entry.phrase ? phrase : bar
+                let relative = Double(rate) * match / currentDeckRate
+                let desired = Double(nextTransitionBars) * grid.secondsPerBar
+                let available = min(entry.durationLimit / relative, duration - start - 0.05)
+                let length = min(desired, available)
+                let evidence = min(available, max(length, 8 * grid.secondsPerBar))
+                if length >= 0.5, current.verifiesDeparture(at: start, length: evidence, into: entry,
+                        outgoingRate: currentDeckRate, incomingRate: Double(rate) * match) {
+                    return PlannedTransition(outgoingStart: start, incomingStart: entry.cue, tempoRatio: relative,
+                                             length: length, phaseAligned: true, phraseAligned: entry.phrase,
+                                             requested: true, oneShot: true)
+                }
+            }
+        }
+        return timedTransition(to: next, at: now, early: true, requested: true)
+    }
+
     private var manualLength: Double { crossfadeDuration > 0 ? crossfadeDuration : 30 }
 
     private var musicalEnd: Double {
@@ -1083,8 +1210,25 @@ public final class PlaybackController {
 
     /// A big tempo change gets an echo at the outgoing beat. With uncertain
     /// timing neither deck is stretched and a short, dry blend keeps playing.
-    private func timedTransition(to next: PlayableItem, at time: Double, early: Bool) -> PlannedTransition {
+    private func timedTransition(to next: PlayableItem, at time: Double, early: Bool,
+                                   requested: Bool = false) -> PlannedTransition {
         let cue = plainCue(for: next)
+        if requested {
+            // No trustworthy shared grid: keep both songs at their own tempo and skip rhythmic effects.
+            let gridBar = queue.current?.measuredGrid?.secondsPerBar
+            let taggedBar = queue.current.flatMap { item -> Double? in
+                guard let bpm = item.bpm, bpm.isFinite, bpm > 0 else { return nil }
+                return 60 / bpm * Double(item.beatsPerBar ?? 4)
+            }
+            let secondsPerBar = gridBar ?? taggedBar ?? 2
+            let desired = Double(nextTransitionBars) * secondsPerBar
+            let remaining = max(0, duration - max(0, time))
+            let incoming = max(0, next.duration - cue)
+            let length = min(desired, remaining, incoming)
+            return PlannedTransition(outgoingStart: max(0, time), incomingStart: cue, tempoRatio: 1,
+                                     length: length, phaseAligned: false, phraseAligned: false,
+                                     requested: true, oneShot: true)
+        }
         let needsGrid = isAutomixing || (beatmatchEnabled && next.measuredGrid != nil)
         let match = early && !needsGrid ? matchRate(for: next) : nil
         let relative = Double(rate) * (match ?? 1) / currentDeckRate
@@ -1121,6 +1265,7 @@ public final class PlaybackController {
         public let phraseAligned: Bool
         public var echoDelay: TimeInterval? = nil
         fileprivate var requested = false
+        fileprivate var oneShot = false
     }
 
     public func plannedTransition(at time: Double) -> PlannedTransition? {
@@ -1195,16 +1340,18 @@ public final class PlaybackController {
             beginCrossfade(next: next, outgoing: deck, incoming: decks[1 - activeIndex], decoder: decoder,
                            length: plan.length, incomingStart: startedAt ?? 0, usePhase: startedAt != nil,
                            tempoRatio: matched ? ratio : nil, boundary: plan.phaseAligned ? plan.outgoingStart : nil,
-                           phrase: plan.phraseAligned, echoDelay: plan.echoDelay)
+                           phrase: plan.phraseAligned, echoDelay: plan.echoDelay, oneShot: plan.oneShot)
         } catch {
             handoffFailed(next, error: error)
         }
     }
 
     private func handoffFailed(_ next: PlayableItem, error: Error) {
+        let wasRequested = suppressGaplessEnqueue
         cancelArmedMix()
         if let current = queue.current { failedHandoff = (current.id, next.id) }
         lastError = error.localizedDescription
+        if wasRequested { enqueueNextForGapless() }
     }
 
     /// Both Next and automatic transitions use the same device-clock launch.
@@ -1212,7 +1359,7 @@ public final class PlaybackController {
                                 decoder: any PCMDecoding, length: TimeInterval,
                                 incomingStart: TimeInterval, usePhase: Bool, tempoRatio: Double?,
                                 manual: Bool = false, boundary: Double? = nil, phrase: Bool = false,
-                                echoDelay: TimeInterval? = nil) {
+                                echoDelay: TimeInterval? = nil, oneShot: Bool = false) {
         // Put a prepared, silent deck on the same device clock as the outgoing audio.
         let outgoingRate = Double(outgoing.effectiveRate)
         incoming.setMatchRate(tempoRatio.map(Float.init))
@@ -1248,6 +1395,7 @@ public final class PlaybackController {
             self.pendingTarget = nil
             guard self.state == .playing, self.queue.nextForSkip == next else {
                 incoming.player.stop()
+                if oneShot { self.clearRequestedMixState() }
                 return
             }
             var display = plannedDisplay
@@ -1281,7 +1429,7 @@ public final class PlaybackController {
                 matched = false
             }
             self.commitMix(next: next, outgoing: outgoing, incoming: incoming, decoder: decoder, display: display,
-                           usePhase: usePhase, matched: matched, manual: manual)
+                           usePhase: usePhase, matched: matched, manual: manual, oneShot: oneShot)
         }
         if scheduled {
             pendingMixStart = boundary
@@ -1318,11 +1466,12 @@ public final class PlaybackController {
     }
 
     private func commitMix(next: PlayableItem, outgoing: Deck, incoming: Deck, decoder: any PCMDecoding,
-                           display: MixDisplay, usePhase: Bool, matched: Bool, manual: Bool) {
+                           display: MixDisplay, usePhase: Bool, matched: Bool, manual: Bool, oneShot: Bool) {
         mixDisplay = display
         let incomingStart = display.incomingStart
         matchedTempo = matched
         cancelTempoReturn()
+        returnsToSongTempo = oneShot && matched
         failedHandoff = nil
         fadeLength = display.length / display.rate
         let swapBass = bassSwapEnabled && (!isAutomixing || matched)
@@ -1391,11 +1540,12 @@ public final class PlaybackController {
     /// The automatic fade's task ends here. A mix the user has taken over with the crossfader is not ended.
     private func finishAutomaticFade() {
         guard !isManualMix else { return }
-        completeFade()
+        completeFade(resumeGapless: true)
     }
 
     /// A transport change invalidates a future launch on the idle deck.
     private func cancelArmedMix() {
+        let cancellingOneShotPending = pendingTransition?.oneShot == true || pendingRequestedMix != nil
         pendingMixStart = nil
         pendingTransition = nil
         pendingTarget = nil
@@ -1404,11 +1554,22 @@ public final class PlaybackController {
             self.armedMix = nil
             decks[1 - activeIndex].player.stop()
         }
+        if cancellingOneShotPending {
+            pendingRequestedMix = nil
+            requestedMixWait?.cancel()
+            requestedMixWait = nil
+            suppressGaplessEnqueue = false
+        }
     }
 
-    private func completeFade() {
+    private func completeFade(resumeGapless: Bool = false) {
+        let wasSuppressed = suppressGaplessEnqueue
         cancelArmedMix()
-        guard let fade else { return }
+        suppressGaplessEnqueue = false
+        guard let fade else {
+            if resumeGapless, wasSuppressed { enqueueNextForGapless() }
+            return
+        }
         self.fade = nil
         isMixing = false
         isManualMix = false
@@ -1425,32 +1586,46 @@ public final class PlaybackController {
         crossfader = activeIndex == 0 ? 0 : 1
         applyVolumes()
         deck.setRate(bitPerfect ? 1 : rate)
-        if matchedTempo, !bitPerfect, isAutomixing {
+        let returnsAfterMix = !bitPerfect && (returnsToSongTempo || (matchedTempo && isAutomixing))
+        if returnsAfterMix {
             returnToSongTempo()
         } else if !matchedTempo || bitPerfect {
             deck.setMatchRate(nil)
+            returnsToSongTempo = false
+        } else {
+            // Legacy manual beatmatched mixes keep their matched rate, exactly as before one-shot Next existed.
+            returnsToSongTempo = false
         }
         matchedTempo = false
+        if resumeGapless, wasSuppressed { enqueueNextForGapless() }
     }
 
     private func cancelTempoReturn() {
         tempoReturn?.cancel()
         tempoReturn = nil
+        returnsToSongTempo = false
     }
 
     /// Hold both decks at one tempo throughout the overlap. Once the outgoing
     /// deck is silent, ease the temporary multiplier back to one over eight bars.
     private func returnToSongTempo() {
-        cancelTempoReturn()
+        tempoReturn?.cancel()
         let initial = deck.matchRate
-        guard abs(initial - 1) > 0.000001 else { deck.setMatchRate(nil); return }
+        guard abs(initial - 1) > 0.000001 else {
+            deck.setMatchRate(nil)
+            returnsToSongTempo = false
+            return
+        }
         let span = min(24, max(4, (queue.current?.measuredGrid?.secondsPerBar ?? 2) * 8))
         tempoReturn = Task { [weak self] in
             var elapsed = 0.0
             var previous = ContinuousClock.now
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                guard let self, self.isAutomixing, self.state != .stopped else { return }
+                guard let self, self.isAutomixing || self.returnsToSongTempo, self.state != .stopped else {
+                    self?.returnsToSongTempo = false
+                    return
+                }
                 let now = ContinuousClock.now
                 let delta = (now - previous).components
                 previous = now
@@ -1460,6 +1635,7 @@ public final class PlaybackController {
                 if elapsed >= span {
                     self.deck.setMatchRate(nil)
                     self.tempoReturn = nil
+                    self.returnsToSongTempo = false
                     return
                 }
                 let t = elapsed / span

@@ -482,6 +482,377 @@ struct PlaybackTests {
         #expect(dry.outgoingStart + dry.length == 100) // The outro can continue past the last kick.
     }
 
+    private func requestedQueue(_ outgoing: PlayableItem, _ incoming: PlayableItem) -> PlaybackController {
+        var queue = PlayQueue()
+        queue.set([outgoing, incoming])
+        let player = PlaybackController()
+        player.restore(queue.snapshot, items: [outgoing.id: outgoing, incoming.id: incoming])
+        return player
+    }
+
+    private func requestedItem(id: Int64, duration: TimeInterval = 200, bpm: Double? = 120,
+                               beatsPerBar: Int? = 4, barsPerPhrase: Int? = 8,
+                               beatPhase: TimeInterval? = 0, gridLocked: Bool? = true,
+                               gridStability: String? = nil, albumKey: String? = nil) -> PlayableItem {
+        PlayableItem(id: id, url: URL(fileURLWithPath: "/unused-requested-\(id)"), title: "Track \(id)",
+                     artist: "Artist", album: albumKey ?? "Album", duration: duration, albumKey: albumKey,
+                     bpm: bpm, beatPhase: beatPhase, beatsPerBar: beatsPerBar, barsPerPhrase: barsPerPhrase,
+                     firstKick: beatPhase, lastKick: duration - 0.5, beatConfidence: 1,
+                     downbeatConfidence: 1, gridStability: gridStability, phraseStartBar: 0,
+                     gridLocked: gridLocked)
+    }
+
+    static func waitForPlayback(upTo seconds: TimeInterval, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(condition(), "Timed out waiting for playback state.")
+    }
+
+    static func tone(seconds: TimeInterval, sampleRate: Double, album: String, in directory: URL) throws -> PlayableItem {
+        let url = directory.appendingPathComponent("tone-\(UUID().uuidString).wav")
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
+        let frames = AVAudioFrameCount(sampleRate * seconds)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        buffer.frameLength = frames
+        for channel in 0..<2 {
+            for index in 0..<Int(frames) {
+                buffer.floatChannelData![channel][index] = 0.0005 * sin(2 * .pi * 440 * Float(index) / Float(sampleRate))
+            }
+        }
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: sampleRate,
+                                       AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 16,
+                                       AVLinearPCMIsFloatKey: false]
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        try file.write(from: buffer)
+        return PlayableItem(id: Int64.random(in: 1...1_000_000), url: url, title: url.lastPathComponent,
+                            artist: "Artist", album: album, duration: seconds, sampleRate: sampleRate, albumKey: album)
+    }
+
+    @Test func nextTransitionBarsNormalizeToTheSupportedSet() {
+        let player = PlaybackController()
+        #expect(player.nextTransitionBars == 8)
+        #expect(PlaybackController.supportedTransitionBars == [8, 12, 16, 24])
+        for bars in PlaybackController.supportedTransitionBars {
+            player.nextTransitionBars = bars
+            #expect(player.nextTransitionBars == bars)
+        }
+        for (requested, expected) in [(0, 8), (10, 8), (14, 12), (20, 16), (23, 24), (100, 24)] {
+            player.nextTransitionBars = requested
+            #expect(player.nextTransitionBars == expected)
+        }
+    }
+
+    @Test(arguments: [8, 12, 16, 24])
+    func requestedNextPlansTheExactSelectedBarsAt120BPM(bars: Int) throws {
+        let player = requestedQueue(requestedItem(id: 1), requestedItem(id: 2))
+        player.nextTransitionBars = bars
+        let plan = player.plannedNextTransition(to: try #require(player.queue.nextForSkip), at: 0.1)
+        #expect(plan.outgoingStart == 2)
+        #expect(plan.length == Double(bars) * 2)
+        #expect(plan.tempoRatio == 1)
+        #expect(plan.phaseAligned && !plan.phraseAligned)
+        #expect(plan.echoDelay == nil)
+    }
+
+    @Test func requestedTwelveBarsAreNotSnappedToAnEightBarPhrase() throws {
+        let player = requestedQueue(requestedItem(id: 1), requestedItem(id: 2, barsPerPhrase: 8))
+        player.nextTransitionBars = 12
+        let plan = player.plannedNextTransition(to: try #require(player.queue.nextForSkip), at: 0.1)
+        #expect(plan.length == 24)
+        #expect(plan.outgoingStart == 2 && !plan.phraseAligned)
+    }
+
+    @Test func requestedPhraseStartIsPreferredOnlyWithinOneBar() throws {
+        let player = requestedQueue(requestedItem(id: 1), requestedItem(id: 2))
+        let next = try #require(player.queue.nextForSkip)
+        let phrase = player.plannedNextTransition(to: next, at: 14.1)
+        #expect(phrase.outgoingStart == 16 && phrase.phraseAligned)
+        let oneBarWait = player.plannedNextTransition(to: next, at: 12.1)
+        #expect(oneBarWait.outgoingStart == 16 && oneBarWait.phraseAligned)
+        let bar = player.plannedNextTransition(to: next, at: 0.1)
+        #expect(bar.outgoingStart == 2 && !bar.phraseAligned)
+    }
+
+    @Test func requestedFallbackUsesGridThenBPMThenDefaultTiming() throws {
+        let grid = requestedQueue(requestedItem(id: 1), requestedItem(id: 2, beatPhase: nil, gridLocked: nil))
+        let gridPlan = grid.plannedNextTransition(to: try #require(grid.queue.nextForSkip), at: 0.1)
+        #expect(gridPlan.length == 16 && !gridPlan.phaseAligned && gridPlan.tempoRatio == 1 && gridPlan.echoDelay == nil)
+
+        let bpm = requestedQueue(requestedItem(id: 1, beatPhase: nil, gridLocked: nil),
+                                 requestedItem(id: 2, beatPhase: nil, gridLocked: nil))
+        let bpmPlan = bpm.plannedNextTransition(to: try #require(bpm.queue.nextForSkip), at: 0.1)
+        #expect(bpmPlan.length == 16 && !bpmPlan.phaseAligned && bpmPlan.tempoRatio == 1 && bpmPlan.echoDelay == nil)
+
+        let untimed = requestedQueue(requestedItem(id: 1, bpm: nil, beatPhase: nil, gridLocked: nil),
+                                     requestedItem(id: 2, bpm: nil, beatPhase: nil, gridLocked: nil))
+        let untimedPlan = untimed.plannedNextTransition(to: try #require(untimed.queue.nextForSkip), at: 0.1)
+        #expect(untimedPlan.length == 16 && !untimedPlan.phaseAligned && untimedPlan.tempoRatio == 1 && untimedPlan.echoDelay == nil)
+    }
+
+    @Test func requestedMatchingRejectsUnstableIncompatibleAndTooFastGrids() throws {
+        let unstable = requestedQueue(requestedItem(id: 1, gridLocked: nil, gridStability: "drifting"),
+                                      requestedItem(id: 2))
+        let unstablePlan = unstable.plannedNextTransition(to: try #require(unstable.queue.nextForSkip), at: 0.1)
+        #expect(!unstablePlan.phaseAligned && unstablePlan.tempoRatio == 1 && unstablePlan.echoDelay == nil)
+
+        let incompatible = requestedQueue(requestedItem(id: 1), requestedItem(id: 2, beatsPerBar: 3))
+        let incompatiblePlan = incompatible.plannedNextTransition(to: try #require(incompatible.queue.nextForSkip), at: 0.1)
+        #expect(!incompatiblePlan.phaseAligned && incompatiblePlan.tempoRatio == 1 && incompatiblePlan.echoDelay == nil)
+
+        let tooFast = requestedQueue(requestedItem(id: 1), requestedItem(id: 2, bpm: 128))
+        let tooFastPlan = tooFast.plannedNextTransition(to: try #require(tooFast.queue.nextForSkip), at: 0.1)
+        #expect(!tooFastPlan.phaseAligned && tooFastPlan.tempoRatio == 1 && tooFastPlan.echoDelay == nil)
+        #expect(tooFastPlan.length == 16)
+    }
+
+    @Test func requestedSameAlbumPlanDoesNotChangeNaturalGaplessBehavior() throws {
+        let player = requestedQueue(requestedItem(id: 1, albumKey: "same"), requestedItem(id: 2, albumKey: "same"))
+        player.crossfadeDuration = 1
+        #expect(player.plannedTransition(at: 0) == nil)
+        let plan = player.plannedNextTransition(to: try #require(player.queue.nextForSkip), at: 0.1)
+        #expect(plan.phaseAligned && plan.length == 16)
+    }
+
+    @Test func requestedPlanClipsShortIncomingAndNearEndOutgoingMusic() throws {
+        let short = requestedQueue(requestedItem(id: 1, duration: 3), requestedItem(id: 2, duration: 1))
+        let clipped = short.plannedNextTransition(to: try #require(short.queue.nextForSkip), at: 0)
+        #expect(clipped.length > 0 && clipped.length <= 1)
+        #expect(clipped.outgoingStart + clipped.length <= 3.000001)
+
+        let ending = requestedQueue(requestedItem(id: 1, duration: 10), requestedItem(id: 2))
+        let nearEnd = ending.plannedNextTransition(to: try #require(ending.queue.nextForSkip), at: 9)
+        #expect(!nearEnd.phaseAligned && nearEnd.tempoRatio == 1 && nearEnd.echoDelay == nil)
+        #expect(nearEnd.outgoingStart == 9 && nearEnd.length == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotNextMixesWithoutEnablingAutoMix() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(4, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        player.next()
+        #expect(player.isMixing)
+        #expect(player.queue.current?.id == 1)
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+        try await Self.waitForPlayback(upTo: 6) { !player.isMixing }
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func disabledOneShotNextPreservesHardSkip() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-hard-skip-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(3, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        var callbacks = 0
+        player.onWillStartMix = { callbacks += 1 }
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        player.next()
+        #expect(player.queue.current?.id == 1)
+        #expect(!player.isMixing && callbacks == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotNextMixesSameAlbumTracks() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-album-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(3, albums: ["same", "same"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        player.next()
+        #expect(player.isMixing && player.queue.current?.id == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotNextEscapesRepeatOne() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-repeat-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(3, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.repeatMode = .one
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        player.next()
+        #expect(player.isMixing && player.queue.current?.id == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func repeatedOneShotNextReplacesThePendingRequest() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-repeat-next-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = Self.gridded(try Self.tones(5, albums: ["X", "Y", "Z"], in: directory), bpm: 240, barsPerPhrase: 8)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(150))
+        player.next()
+        #expect(player.pendingMixStart != nil && player.queue.current?.id == 0)
+        player.next()
+        #expect(player.pendingMixStart != nil && player.queue.current?.id == 0)
+        try await Self.waitForPlayback(upTo: 3) { player.isMixing && player.queue.current?.id == 1 }
+        player.next()
+        try await Self.waitForPlayback(upTo: 4) { player.isMixing && player.queue.current?.id == 2 }
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotNextWithNoNextStopsWithoutCallingTheMixCallback() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-none-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(2, albums: ["X"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        var callbacks = 0
+        player.onWillStartMix = { callbacks += 1 }
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        player.next()
+        #expect(player.state == .stopped && callbacks == 0 && !player.isMixing)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotNextSuppressesLateGaplessEnqueuesAndResumesAfterCompletion() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-gapless-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = Self.gridded(try Self.tones(3, albums: ["X", "Y", "Z"], in: directory), bpm: 240, barsPerPhrase: 8)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        ReadAhead.shared.isEnabled = true
+        defer { ReadAhead.shared.isEnabled = false }
+        player.play(items)
+        defer { player.stop() }
+        try await Self.waitForPlayback(upTo: 2) { player.hasEnqueuedNext }
+        try await Task.sleep(for: .milliseconds(100))
+        player.next()
+        #expect(player.isGaplessEnqueueSuppressed)
+        #expect(!player.hasEnqueuedNext)
+        // A ReadAhead completion that arrives after Next must not put the old decoder back.
+        player.enqueueNextForGapless()
+        #expect(!player.hasEnqueuedNext)
+        try await Self.waitForPlayback(upTo: 3) { player.isMixing && player.queue.current?.id == 1 }
+        try await Self.waitForPlayback(upTo: 5) { !player.isMixing }
+        #expect(!player.isGaplessEnqueueSuppressed)
+        try await Self.waitForPlayback(upTo: 3) { player.hasEnqueuedNext }
+        #expect(player.enqueuedNextItem?.id == 2)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotNextDefersUntilBitPerfectDeviceRestoreSettles() async throws {
+        guard let device = OutputDevice.systemDefault else { return }
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-bitperfect-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var first = try Self.tone(seconds: 4, sampleRate: device.sampleRate, album: "X", in: directory)
+        var second = try Self.tone(seconds: 4, sampleRate: device.sampleRate, album: "Y", in: directory)
+        first.id = 1_001
+        second.id = 1_002
+        let items = [first, second]
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.bitPerfect = true
+        defer { player.stop(); player.bitPerfect = false }
+        player.play(items)
+        try await Self.waitForPlayback(upTo: 3) { player.state == .playing && player.currentTime > 0.05 }
+
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        defer { continuation.finish() }
+        let blocker = player.scheduleDeviceChange {
+            var iterator = stream.makeAsyncIterator()
+            _ = await iterator.next()
+            return true
+        }
+        var callbacks = 0
+        player.onWillStartMix = {
+            callbacks += 1
+            player.bitPerfect = false
+        }
+        player.next()
+        #expect(callbacks == 1 && !player.bitPerfect)
+        #expect(player.isGaplessEnqueueSuppressed && !player.isMixing)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(!player.isMixing, "Next must not start a second deck while the device clock is moving")
+        continuation.finish()
+        _ = await blocker.value
+        try await Self.waitForPlayback(upTo: 4) { player.isMixing }
+        #expect(player.queue.current?.id == 1_002)
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func oneShotTempoReturnsWhileAutoMixStaysOff() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-tempo-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var items = Self.gridded(try Self.tones(12, albums: ["X", "Y"], in: directory), bpm: 480, barsPerPhrase: 8)
+        items[1].bpm = 496
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(150))
+        player.next()
+        try await Self.waitForPlayback(upTo: 3) { player.isMixing }
+        let matched = 480.0 / 496.0
+        #expect(abs(player.currentDeckRate - matched) < 0.0001)
+        try await Self.waitForPlayback(upTo: 6) { !player.isMixing }
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+        #expect(abs(player.currentDeckRate - matched) < 0.0001)
+        try await Self.waitForPlayback(upTo: 2) { player.currentDeckRate > matched + 0.005 }
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+        try await Self.waitForPlayback(upTo: 5) { player.currentDeckRate == 1 }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func pendingOneShotReplansWhenAnalysisChanges() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-one-shot-replan-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = Self.gridded(try Self.tones(10, albums: ["X", "Y"], in: directory), bpm: 120, barsPerPhrase: 8)
+        let player = PlaybackController()
+        player.volume = 0
+        player.oneShotNextEnabled = true
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(150))
+        player.next()
+        #expect(player.pendingMixStart != nil)
+        var updated = try #require(player.queue.current)
+        updated.beatPhase = 0.5
+        player.updateAnalysis(from: updated)
+        let replanned = try #require(player.pendingMixStart)
+        #expect(abs(replanned - 2.5) < 0.001)
+        #expect(!player.isAutomixing && !player.beatmatchEnabled)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func legacyMixCommandDoesNotCallTheOneShotCallback() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "nu-legacy-mix-callback-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = try Self.tones(3, albums: ["X", "Y"], in: directory)
+        let player = PlaybackController()
+        player.volume = 0
+        player.crossfadeDuration = 1
+        var callbacks = 0
+        player.onWillStartMix = { callbacks += 1 }
+        player.play(items)
+        defer { player.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        player.mixNextNow()
+        #expect(player.isMixing && callbacks == 0)
+    }
+
     #if os(macOS)
     @Test(.enabled(if: ProcessInfo.processInfo.environment["NU_PYRO_OUTPUT"] != nil), .timeLimit(.minutes(1)))
     func pyroNextMixesFourBarsRestoresTempoThenEchoesAcrossAJump() async throws {

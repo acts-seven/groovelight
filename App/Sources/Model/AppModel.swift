@@ -291,6 +291,10 @@ final class AppModel {
         }
         PlaybackPrefs.register()
         PlaybackPrefs.apply(to: player)
+        player.onWillStartMix = { [weak self] in
+            guard let self, self.player.bitPerfect else { return }
+            self.setBitPerfect(false)
+        }
         loudness.setEnabled(player.normalization != .off)
         tempo.setEnabled(UserDefaults.standard.bool(forKey: PlaybackPrefs.tempoAnalysis))
         backup = BackupManager(model: self)
